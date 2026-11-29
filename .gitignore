@@ -98,3 +98,11 @@ docker-volumes/
 !/mvnw.cmd
 !/.mvn/wrapper/maven-wrapper.properties
 !/.mvn/wrapper/maven-wrapper.jar
+
+# Internal development documentation
+/AGENTS.md
+/ERRATA.md
+/docs/build-guide.md
+/docs/decisions.md
+/docs/progress.md
+/docs/handoffs/

@@ -31,6 +31,20 @@ Use one IntelliJ Java 21 run configuration for each role. Copy the matching `.en
 
 Keep credentials out of the JDBC URL. GitHub, Gemini and OAuth credentials are unnecessary for this setup. Only the API role owns Flyway migrations.
 
+## Startup and health
+
+Each JVM waits for an authenticated PostgreSQL connection and a successful `SELECT 1` before continuing startup. The defaults are a 60-second deadline and a 2-second retry interval. Override them with `TRIAGE_STARTUP_DATABASETIMEOUT` and `TRIAGE_STARTUP_RETRYINTERVAL`. Both must be positive, and the interval must be shorter than the deadline. Confirmed authentication errors fail immediately.
+
+The application sets the JVM-wide timezone to UTC before JDBC connects, regardless of the host timezone. Maven and packaged application launches use the same initializer. Local launch settings can omit the temporary `JAVA_TOOL_OPTIONS=-Duser.timezone=UTC` workaround.
+
+| API endpoint | Meaning |
+| --- | --- |
+| `GET /actuator/health` | Aggregate health status. |
+| `GET /actuator/health/liveness` | JVM liveness. A database outage does not change liveness. |
+| `GET /actuator/health/readiness` | Boot is accepting traffic and an authenticated PostgreSQL probe succeeds. |
+
+The API makes these three responses available without credentials and hides component details. The aggregate also lists the public probe group names. Worker and executor have no HTTP listener. M0 requires no application schema version. API startup still waits for Flyway initialization, and worker and executor run no migrations.
+
 ## Storage, shutdown and troubleshooting
 
 ```powershell

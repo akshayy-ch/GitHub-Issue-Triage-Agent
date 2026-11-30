@@ -220,8 +220,9 @@ class RuntimeRoleIsolationTests {
                 .withProperty(DATABASE_PASSWORD, MARKER);
     }
 
-    private static SpringApplication application(Map<String, Object> variables) {
+    static SpringApplication application(Map<String, Object> variables) {
         var application = new SpringApplication(TriageAgentApplication.class);
+        useTestProbe(application, budget -> SchemaRequirement.State.READY);
         var environment = new StandardEnvironment();
         environment.getPropertySources().replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
                 systemEnvironment(variables));
@@ -240,6 +241,14 @@ class RuntimeRoleIsolationTests {
                 "spring.main.banner-mode", "off"
         ));
         return application;
+    }
+
+    static void useTestProbe(SpringApplication application, StartupReadiness.Probe probe) {
+        var initializers = new java.util.ArrayList<>(application.getInitializers());
+        assertThat(initializers.stream().filter(DatabaseStartupInitializer.class::isInstance).count()).isEqualTo(1);
+        initializers.removeIf(DatabaseStartupInitializer.class::isInstance);
+        initializers.add(new DatabaseStartupInitializer(database -> probe));
+        application.setInitializers(initializers);
     }
 
     private static SystemEnvironmentPropertySource systemEnvironment(Map<String, Object> variables) {

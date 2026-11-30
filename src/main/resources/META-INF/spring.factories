@@ -1,2 +1,5 @@
 org.springframework.boot.EnvironmentPostProcessor=\
 com.akshay.triageagent.config.RuntimeRoleEnvironmentPostProcessor
+
+org.springframework.context.ApplicationContextInitializer=\
+com.akshay.triageagent.config.DatabaseStartupInitializer

@@ -1,5 +1,6 @@
 package com.akshay.triageagent.config;
 
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
@@ -40,14 +41,34 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         requireExplicitDatabase(binder);
 
         environment.addActiveProfile(roleProfile);
-        environment.getPropertySources().addFirst(new MapPropertySource("triageRuntimeBoundaries", Map.of(
-                "spring.main.web-application-type", role == RuntimeRole.API ? "servlet" : "none",
-                "spring.ai.model.chat", "none",
-                "spring.flyway.enabled", role == RuntimeRole.API,
-                "management.endpoints.web.exposure.include", "health",
-                "management.endpoint.env.access", "none",
-                "management.endpoint.configprops.access", "none"
-        )));
+        var boundaries = new HashMap<String, Object>(Map.ofEntries(
+                Map.entry("spring.main.web-application-type", role == RuntimeRole.API ? "servlet" : "none"),
+                Map.entry("spring.ai.model.chat", "none"),
+                Map.entry("spring.flyway.enabled", role == RuntimeRole.API),
+                Map.entry("spring.flyway.validate-on-migrate", true),
+                Map.entry("spring.flyway.clean-disabled", true),
+                Map.entry("spring.flyway.baseline-on-migrate", false),
+                Map.entry("spring.sql.init.mode", "never"),
+                Map.entry("management.endpoints.web.exposure.include", "health"),
+                Map.entry("management.endpoint.env.access", "none"),
+                Map.entry("management.endpoint.configprops.access", "none"),
+                Map.entry("management.health.db.enabled", false),
+                Map.entry("management.endpoint.health.show-details", "never"),
+                Map.entry("management.endpoint.health.show-components", "never")
+        ));
+        if (role == RuntimeRole.API) {
+            boundaries.putAll(Map.of(
+                    "management.endpoints.web.base-path", "/actuator",
+                    "management.endpoint.health.probes.enabled", true,
+                    "management.endpoint.health.group.liveness.include", "livenessState",
+                    "management.endpoint.health.group.readiness.include", "readinessState,postgres",
+                    "management.endpoint.health.group.liveness.show-details", "never",
+                    "management.endpoint.health.group.liveness.show-components", "never",
+                    "management.endpoint.health.group.readiness.show-details", "never",
+                    "management.endpoint.health.group.readiness.show-components", "never"
+            ));
+        }
+        environment.getPropertySources().addFirst(new MapPropertySource("triageRuntimeBoundaries", boundaries));
     }
 
     private static RuntimeRole selectRole(Binder binder) {

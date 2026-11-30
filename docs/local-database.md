@@ -45,6 +45,12 @@ The application sets the JVM-wide timezone to UTC before JDBC connects, regardle
 
 The API makes these three responses available without credentials and hides component details. The aggregate also lists the public probe group names. Worker and executor have no HTTP listener. M0 requires no application schema version. API startup still waits for Flyway initialization, and worker and executor run no migrations.
 
+## Verify with Testcontainers
+
+Use Java 21 and a running Docker daemon with Linux container support. From the repository root, run `.\mvnw.cmd clean verify`. The build runs the focused tests and the real PostgreSQL integration suite. Testcontainers pulls `postgres:16.16`, assigns its own ports, and removes its test container at suite teardown. The suite uses synthetic credentials and a separate database for every case. It does not use the Compose service or the native PostgreSQL listener.
+
+Use `.\mvnw.cmd test` for the Docker-independent tests, including the local WireMock exchange. Full verification requires Docker. There is no automatic fallback to an embedded or mocked database.
+
 ## Storage, shutdown and troubleshooting
 
 ```powershell

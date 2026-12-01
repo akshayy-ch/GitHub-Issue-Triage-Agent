@@ -1,5 +1,6 @@
 package com.akshay.triageagent;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -150,6 +151,10 @@ class TriageAgentApplicationIT {
             try (var connection = context.getBean(DataSource.class).getConnection()) {
                 assertThat(readValue(connection, "SELECT 1", Integer.class)).isEqualTo(1);
                 assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isTrue();
+                assertThat(readValue(connection, """
+                        SELECT NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public'
+                          AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations'))
+                        """, Boolean.class)).isTrue();
             }
             assertExternalClientsInactive(context);
             assertThat(context.getBean(CredentialProperties.class).githubExecutionToken()).isNullOrEmpty();
@@ -263,9 +268,9 @@ class TriageAgentApplicationIT {
             tableIdentity = tableIdentity(jdbc);
             assertThat(jdbc.queryForList("""
                     SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
-                        AND tablename IN ('webhook_deliveries', 'triage_jobs')
+                        AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations')
                     """, String.class)).contains("idx_deliveries_hash", "uq_active_job", "idx_jobs_due",
-                    "idx_jobs_leases", "idx_jobs_delivery");
+                    "idx_jobs_leases", "idx_jobs_delivery", "idx_runs_issue", "uq_runs_job_lease", "uq_invocations_run_step");
         }
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
             var jdbc = jdbc(context);
@@ -279,7 +284,8 @@ class TriageAgentApplicationIT {
             throws Exception {
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
             var history = assertSuccessfulMigrations(jdbc(context));
-            for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql"}) {
+            for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
+                    "V3__triage_runs.sql", "V4__tool_invocations.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -481,6 +487,154 @@ class TriageAgentApplicationIT {
         }
     }
 
+    @Test
+    void runDefaultsAndHistoricalClaimIdentity() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "historical", "a");
+            UUID otherJob = insertRunFixtureJob(jdbc, "other-job", "b");
+            long lease = (long) Integer.MAX_VALUE + 1;
+            assertThat(jdbc.update("UPDATE triage_jobs SET lease_version = ? WHERE id = ?", lease, job)).isOne();
+            UUID run = insertRun(jdbc, job, lease);
+            assertThat(run).isNotNull();
+            var defaults = jdbc.queryForMap("""
+                    SELECT status, tokens_in, tokens_out, estimated_cost_usd, started_at, termination_reason,
+                           latency_ms, completed_at, spring_boot_version, spring_ai_version
+                    FROM triage_runs WHERE id = ?
+                    """, run);
+            assertThat(defaults).containsEntry("status", "RUNNING").containsEntry("tokens_in", 0)
+                    .containsEntry("tokens_out", 0).containsEntry("estimated_cost_usd", new BigDecimal("0.000000"))
+                    .containsEntry("termination_reason", null).containsEntry("latency_ms", null)
+                    .containsEntry("completed_at", null).containsEntry("spring_boot_version", null)
+                    .containsEntry("spring_ai_version", null);
+            assertThat(defaults.get("started_at")).isNotNull();
+            rejected(() -> insertRun(jdbc, UUID.randomUUID(), lease), "23503", "fk_runs_job");
+            rejected(() -> insertRun(jdbc, job, lease), "23505", "uq_runs_job_lease");
+            assertThat(jdbc.update("UPDATE triage_jobs SET lease_version = ? WHERE id = ?", lease + 1, job)).isOne();
+            assertThat(insertRun(jdbc, job, lease + 1)).isNotEqualTo(run);
+            assertThat(insertRun(jdbc, otherJob, lease)).isNotEqualTo(run);
+            assertThat(jdbc.queryForObject("SELECT lease_version FROM triage_runs WHERE id = ?", Long.class, run))
+                    .isEqualTo(lease);
+            rejected(() -> jdbc.update("DELETE FROM triage_jobs WHERE id = ?", job), "23503", "fk_runs_job");
+        }
+    }
+
+    @Test
+    void runIntegrityAndFrameworkProvenance() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "run-integrity", "a");
+            UUID run = insertRun(jdbc, job, 1);
+            for (String status : List.of("RUNNING", "AWAITING_APPROVAL", "NEEDS_HUMAN", "COMPLETED",
+                    "FAILED", "SUPERSEDED")) {
+                assertThat(jdbc.update("UPDATE triage_runs SET status = ? WHERE id = ?", status, run)).isOne();
+            }
+            for (String reason : List.of("COMPLETED", "TOOL_CAP", "TURN_CAP", "DEADLINE", "BUDGET",
+                    "LEASE_LOST", "MODEL_ERROR", "REPAIR_FALLBACK")) {
+                assertThat(jdbc.update("UPDATE triage_runs SET termination_reason = ? WHERE id = ?", reason, run))
+                        .isOne();
+            }
+            for (int value : new int[]{0, -1}) {
+                rejected(() -> insertRun(jdbc, job, value), "23514", "ck_runs_lease_positive");
+                rejected(() -> jdbc.update("UPDATE triage_runs SET issue_number = ? WHERE id = ?", value, run),
+                        "23514", "ck_runs_issue_positive");
+            }
+            Map<String, String> invalidAssignments = Map.of(
+                    "status = 'UNKNOWN'", "ck_runs_status",
+                    "termination_reason = 'UNKNOWN'", "ck_runs_termination_reason",
+                    "tokens_in = -1", "ck_runs_tokens_in_nonnegative",
+                    "tokens_out = -1", "ck_runs_tokens_out_nonnegative",
+                    "estimated_cost_usd = -0.000001", "ck_runs_cost_nonnegative_finite",
+                    "estimated_cost_usd = 'NaN'::numeric", "ck_runs_cost_nonnegative_finite",
+                    "latency_ms = -1", "ck_runs_latency_nonnegative",
+                    "completed_at = started_at - interval '1 second'", "ck_runs_completion_order");
+            invalidAssignments.forEach((assignment, constraint) ->
+                    rejected(() -> jdbc.update("UPDATE triage_runs SET " + assignment + " WHERE id = ?", run),
+                            "23514", constraint));
+
+            assertThat(jdbc.update("UPDATE triage_runs SET completed_at = started_at WHERE id = ?", run)).isOne();
+            assertThat(jdbc.update("""
+                    UPDATE triage_runs SET completed_at = started_at + interval '1 second', latency_ms = 0,
+                        spring_boot_version = '1.2.3-fixture', spring_ai_version = '4.5.6-fixture' WHERE id = ?
+                    """, run)).isOne();
+            assertThat(jdbc.queryForMap("SELECT spring_boot_version, spring_ai_version FROM triage_runs WHERE id = ?", run))
+                    .containsExactlyInAnyOrderEntriesOf(Map.of(
+                            "spring_boot_version", "1.2.3-fixture", "spring_ai_version", "4.5.6-fixture"));
+            for (String blank : List.of("", " \t\n")) {
+                rejected(() -> jdbc.update("UPDATE triage_runs SET spring_boot_version = ? WHERE id = ?", blank, run),
+                        "23514", "ck_runs_spring_boot_version_nonblank");
+                rejected(() -> jdbc.update("UPDATE triage_runs SET spring_ai_version = ? WHERE id = ?", blank, run),
+                        "23514", "ck_runs_spring_ai_version_nonblank");
+            }
+        }
+    }
+
+    @Test
+    void invocationDefaultsIntegrityJsonAndScopedCascade() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "invocation", "a");
+            UUID run = insertRun(jdbc, job, 1);
+            UUID otherRun = insertRun(jdbc, job, 2);
+            UUID invocation = jdbc.queryForObject(INVOCATION_INSERT + " RETURNING id", UUID.class, run, 0, "fixture", true);
+            assertThat(invocation).isNotNull();
+            var defaults = jdbc.queryForMap("""
+                    SELECT step_index, success, arguments_json, result_json, duration_ms, error_message, created_at
+                    FROM tool_invocations WHERE id = ?
+                    """, invocation);
+            assertThat(defaults).containsEntry("step_index", 0).containsEntry("success", true)
+                    .containsEntry("arguments_json", null).containsEntry("result_json", null)
+                    .containsEntry("duration_ms", null).containsEntry("error_message", null);
+            assertThat(defaults.get("created_at")).isNotNull();
+
+            UUID failed = jdbc.queryForObject("""
+                    INSERT INTO tool_invocations (run_id, step_index, tool_name, arguments_json, result_json,
+                        duration_ms, success, error_message)
+                    VALUES (?, 1, 'fixture', '{"query":{"limit":2}}', '{"items":[1,2]}', 0, false, 'Fixture failure')
+                    RETURNING id
+                    """, UUID.class, run);
+            assertThat(jdbc.queryForMap("""
+                    SELECT success, arguments_json #>> '{query,limit}' AS query_limit,
+                        result_json -> 'items' ->> 1 AS item, error_message FROM tool_invocations WHERE id = ?
+                    """, failed)).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "success", false, "query_limit", "2", "item", "2", "error_message", "Fixture failure"));
+            assertThat(jdbc.update(INVOCATION_INSERT, otherRun, 0, "fixture", true)).isOne();
+            rejected(() -> jdbc.update(INVOCATION_INSERT, UUID.randomUUID(), 0, "fixture", true),
+                    "23503", "fk_invocations_run");
+            rejected(() -> jdbc.update(INVOCATION_INSERT, run, 0, "fixture", true),
+                    "23505", "uq_invocations_run_step");
+            rejected(() -> jdbc.update(INVOCATION_INSERT, run, -1, "fixture", true),
+                    "23514", "ck_invocations_step_nonnegative");
+            for (String blank : List.of("", " \t\n")) {
+                rejected(() -> jdbc.update(INVOCATION_INSERT, run, 2, blank, true),
+                        "23514", "ck_invocations_tool_name_nonblank");
+            }
+            rejected(() -> jdbc.update("UPDATE tool_invocations SET duration_ms = -1 WHERE id = ?", invocation),
+                    "23514", "ck_invocations_duration_nonnegative");
+            rejected(() -> jdbc.update("""
+                    INSERT INTO tool_invocations (run_id, step_index, tool_name) VALUES (?, 2, 'fixture')
+                    """, run), "23502", null);
+            assertThat(jdbc.update("DELETE FROM triage_runs WHERE id = ?", run)).isOne();
+            assertThat(jdbc.queryForList("SELECT run_id FROM tool_invocations", UUID.class)).containsExactly(otherRun);
+        }
+    }
+
+    private static final String INVOCATION_INSERT = """
+            INSERT INTO tool_invocations (run_id, step_index, tool_name, success) VALUES (?, ?, ?, ?)
+            """;
+
+    private static UUID insertRunFixtureJob(JdbcTemplate jdbc, String fixture, String digestCharacter) {
+        UUID delivery = insertDelivery(jdbc, fixture, "issues", "opened", 42);
+        return jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, digestCharacter.repeat(64));
+    }
+
+    private static UUID insertRun(JdbcTemplate jdbc, UUID job, long lease) {
+        return jdbc.queryForObject("""
+                INSERT INTO triage_runs (job_id, lease_version, issue_number, issue_title)
+                VALUES (?, ?, 42, '') RETURNING id
+                """, UUID.class, job, lease);
+    }
+
     private static final String JOB_INSERT = """
             INSERT INTO triage_jobs (delivery_id, idempotency_key, issue_updated_at)
             VALUES (?, ?, TIMESTAMPTZ '2026-01-01 00:00:00+00')
@@ -499,14 +653,20 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "1", "script", "V1__webhook_deliveries.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "2", "script", "V2__triage_jobs.sql", "success", true)));
+                        "version", "2", "script", "V2__triage_jobs.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "3", "script", "V3__triage_runs.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "4", "script", "V4__tool_invocations.sql", "success", true)));
         return history;
     }
 
     private static Map<String, Object> tableIdentity(JdbcTemplate jdbc) {
         var identity = jdbc.queryForMap("""
                 SELECT to_regclass('public.webhook_deliveries')::oid AS deliveries,
-                       to_regclass('public.triage_jobs')::oid AS jobs
+                       to_regclass('public.triage_jobs')::oid AS jobs,
+                       to_regclass('public.triage_runs')::oid AS runs,
+                       to_regclass('public.tool_invocations')::oid AS invocations
                 """);
         assertThat(identity.values()).doesNotContainNull();
         return identity;

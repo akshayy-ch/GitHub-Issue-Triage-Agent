@@ -153,7 +153,8 @@ class TriageAgentApplicationIT {
                 assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isTrue();
                 assertThat(readValue(connection, """
                         SELECT NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public'
-                          AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations'))
+                          AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations',
+                                            'proposed_actions', 'action_executions'))
                         """, Boolean.class)).isTrue();
             }
             assertExternalClientsInactive(context);
@@ -268,9 +269,12 @@ class TriageAgentApplicationIT {
             tableIdentity = tableIdentity(jdbc);
             assertThat(jdbc.queryForList("""
                     SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
-                        AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations')
+                        AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations',
+                                            'proposed_actions', 'action_executions')
                     """, String.class)).contains("idx_deliveries_hash", "uq_active_job", "idx_jobs_due",
-                    "idx_jobs_leases", "idx_jobs_delivery", "idx_runs_issue", "uq_runs_job_lease", "uq_invocations_run_step");
+                    "idx_jobs_leases", "idx_jobs_delivery", "idx_runs_issue", "uq_runs_job_lease", "uq_invocations_run_step",
+                    "uq_runs_id_job", "uq_proposals_run", "uq_live_proposal", "idx_proposals_status",
+                    "idx_proposals_job", "uq_exec_key", "uq_exec_proposal_action", "idx_exec_due", "idx_exec_leases");
         }
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
             var jdbc = jdbc(context);
@@ -285,7 +289,8 @@ class TriageAgentApplicationIT {
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
             var history = assertSuccessfulMigrations(jdbc(context));
             for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
-                    "V3__triage_runs.sql", "V4__tool_invocations.sql"}) {
+                    "V3__triage_runs.sql", "V4__tool_invocations.sql",
+                    "V5__proposed_actions.sql", "V6__action_executions.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -441,47 +446,7 @@ class TriageAgentApplicationIT {
             UUID firstDelivery = insertDelivery(jdbc, "fixture-race-first", "issues", "opened", 42);
             UUID secondDelivery = insertDelivery(jdbc, "fixture-race-second", "issues", "opened", 42);
             String key = "e".repeat(64);
-            var dataSource = context.getBean(DataSource.class);
-            try (var first = dataSource.getConnection(); var second = dataSource.getConnection()) {
-                first.setAutoCommit(false);
-                second.setAutoCommit(false);
-                int firstPid = first.unwrap(PGConnection.class).getBackendPID();
-                int secondPid = second.unwrap(PGConnection.class).getBackendPID();
-                assertThat(firstPid).isNotEqualTo(secondPid);
-                try (var bound = second.createStatement()) {
-                    bound.execute("SET LOCAL statement_timeout = '10s'");
-                }
-                var inserter = Executors.newSingleThreadExecutor();
-                try {
-                    insertJob(first, firstDelivery, key);
-                    var contender = inserter.submit(() -> {
-                        try {
-                            insertJob(second, secondDelivery, key);
-                            second.commit();
-                            return "COMMITTED";
-                        } catch (SQLException failure) {
-                            second.rollback();
-                            return failure.getSQLState();
-                        }
-                    });
-                    await("the second insert to wait on the first PostgreSQL transaction", Duration.ofSeconds(5),
-                            () -> Boolean.TRUE.equals(jdbc.queryForObject(
-                                    "SELECT ? = ANY(pg_blocking_pids(?))", Boolean.class, firstPid, secondPid)));
-                    first.commit();
-                    assertThat(contender.get(10, TimeUnit.SECONDS)).isEqualTo("23505");
-                } finally {
-                    // Release PostgreSQL's lock before joining the contender or closing its connection.
-                    try {
-                        first.rollback();
-                    } finally {
-                        inserter.shutdown();
-                        if (!inserter.awaitTermination(12, TimeUnit.SECONDS)) {
-                            inserter.shutdownNow();
-                            throw new AssertionError("Concurrent insert did not terminate");
-                        }
-                    }
-                }
-            }
+            assertConcurrentConflict(context, JOB_INSERT, firstDelivery, secondDelivery, key, "uq_active_job");
             assertThat(jdbc.queryForList("SELECT delivery_id FROM triage_jobs WHERE idempotency_key = ?", UUID.class, key))
                     .containsExactly(firstDelivery);
         }
@@ -619,6 +584,222 @@ class TriageAgentApplicationIT {
         }
     }
 
+    private static final String PROPOSAL_INSERT = "INSERT INTO proposed_actions (run_id, job_id) VALUES (?, ?)";
+
+    @Test
+    void proposalDefaultsAndAuditRelationships() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "proposal", "a");
+            UUID other = insertRunFixtureJob(jdbc, "other", "b");
+            UUID run = insertRun(jdbc, job, 1);
+            rejected(() -> jdbc.update(PROPOSAL_INSERT, null, job), "23502", null);
+            rejected(() -> jdbc.update(PROPOSAL_INSERT, run, null), "23502", null);
+            rejected(() -> jdbc.update(PROPOSAL_INSERT, UUID.randomUUID(), job), "23503", "fk_proposals_run_job");
+            rejected(() -> jdbc.update(PROPOSAL_INSERT, run, other), "23503", "fk_proposals_run_job");
+            var row = jdbc.queryForMap(PROPOSAL_INSERT + " " + """
+                    RETURNING id, revision, proposed_labels = '{}'::text[] AS empty_labels, approval_status,
+                        needs_human_triage, created_at, updated_at, reviewed_by, reviewed_by_github_id, reviewed_at,
+                        final_labels, final_comment, rejection_reason, issue_snapshot_hash, approved_manifest_hash
+                    """, run, job);
+            assertThat(row.get("id")).isInstanceOf(UUID.class);
+            assertThat(row).containsEntry("revision", 1).containsEntry("empty_labels", true)
+                    .containsEntry("approval_status", "PENDING_APPROVAL").containsEntry("needs_human_triage", false);
+            assertThat(row.get("created_at")).isNotNull().isEqualTo(row.get("updated_at"));
+            for (String field : List.of("reviewed_by", "reviewed_by_github_id", "reviewed_at", "final_labels",
+                    "final_comment", "rejection_reason", "issue_snapshot_hash", "approved_manifest_hash")) {
+                assertThat(row).containsEntry(field, null);
+            }
+            rejected(() -> insertProposal(jdbc, run, job, "REJECTED"), "23505", "uq_proposals_run");
+            rejected(() -> jdbc.update("DELETE FROM triage_runs WHERE id = ?", run), "23503", "fk_proposals_run_job");
+            // Both the run and the proposal reference the job. Either FK can block the delete first.
+            rejected(() -> jdbc.update("DELETE FROM triage_jobs WHERE id = ?", job), "23503", null);
+            assertThat(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT FROM pg_constraint WHERE conname = 'fk_proposals_job'
+                        AND conrelid = 'proposed_actions'::regclass AND confrelid = 'triage_jobs'::regclass
+                        AND contype = 'f' AND confdeltype = 'a')
+                    """, Boolean.class)).isTrue();
+        }
+    }
+
+    @Test
+    void proposalReviewDataAndDigestDomains() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "review", "a");
+            UUID id = insertProposal(jdbc, insertRun(jdbc, job, 1), job, "APPROVED");
+            String snapshot = "ab12".repeat(16);
+            String manifest = "cd34".repeat(16);
+            jdbc.update("""
+                    UPDATE proposed_actions SET proposed_labels = ARRAY['bug', 'area, ui'],
+                        final_labels = ARRAY['reviewed'], draft_comment = 'draft', final_comment = 'final',
+                        evidence_json = '{"refs":[{"issue":42}]}', validation_notes = '{"labels":{"removed":["bug"]}}',
+                        reviewed_by = 'fixture', reviewed_by_github_id = 3000000000, reviewed_at = created_at,
+                        duplicate_issue_number = 7, issue_snapshot_hash = ?, approved_manifest_hash = ? WHERE id = ?
+                    """, snapshot, manifest, id);
+            assertThat(jdbc.queryForMap("""
+                    SELECT proposed_labels = ARRAY['bug', 'area, ui'] AS proposed,
+                        final_labels = ARRAY['reviewed'] AS frozen, draft_comment, final_comment,
+                        evidence_json #>> '{refs,0,issue}' AS issue, validation_notes #>> '{labels,removed,0}' AS removed,
+                        reviewed_by, reviewed_by_github_id, issue_snapshot_hash, approved_manifest_hash
+                    FROM proposed_actions WHERE id = ?
+                    """, id)).containsAllEntriesOf(Map.of("proposed", true, "frozen", true, "draft_comment", "draft",
+                    "final_comment", "final", "issue", "42", "removed", "bug", "reviewed_by", "fixture",
+                    "reviewed_by_github_id", 3000000000L, "issue_snapshot_hash", snapshot, "approved_manifest_hash", manifest));
+            for (String confidence : List.of("LOW", "MEDIUM", "HIGH")) {
+                assertThat(jdbc.update("UPDATE proposed_actions SET confidence = ? WHERE id = ?", confidence, id)).isOne();
+            }
+            Map.of("revision = 0", "revision", "duplicate_issue_number = -1", "duplicate",
+                    "reviewed_by_github_id = 0", "reviewer", "approval_status = 'INVALID'", "status",
+                    "confidence = 'INVALID'", "confidence", "updated_at = created_at - interval '1s'", "update_order",
+                    "reviewed_at = created_at - interval '1s'", "review_order").forEach((assignment, check) ->
+                    rejected(() -> jdbc.update("UPDATE proposed_actions SET " + assignment + " WHERE id = ?", id),
+                            "23514", "ck_proposals_" + check));
+            for (String bad : List.of("a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64),
+                    "a".repeat(63) + " ", snapshot + " ")) {
+                rejected(() -> jdbc.update("UPDATE proposed_actions SET issue_snapshot_hash = ? WHERE id = ?", bad, id),
+                        "23514", "ck_proposals_snapshot_hash");
+                rejected(() -> jdbc.update("UPDATE proposed_actions SET approved_manifest_hash = ? WHERE id = ?", bad, id),
+                        "23514", "ck_proposals_manifest_hash");
+            }
+        }
+    }
+
+    @Test
+    void liveProposalsCompetePerJobAndPreserveHistoryForTheSameIssue() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            var live = List.of("PENDING_APPROVAL", "APPROVED");
+            for (String existing : live) {
+                UUID job = insertRunFixtureJob(jdbc, existing, existing.equals("APPROVED") ? "a" : "b");
+                long lease = 0;
+                for (String terminal : List.of("EXECUTED", "EXECUTION_FAILED", "REJECTED", "SUPERSEDED", "STALE")) {
+                    insertProposal(jdbc, insertRun(jdbc, job, ++lease), job, terminal);
+                }
+                insertProposal(jdbc, insertRun(jdbc, job, ++lease), job, existing);
+                for (String incoming : live) {
+                    UUID run = insertRun(jdbc, job, ++lease);
+                    rejected(() -> insertProposal(jdbc, run, job, incoming), "23505", "uq_live_proposal");
+                }
+            }
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions", Long.class)).isEqualTo(12L);
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(DISTINCT job_id) FROM proposed_actions
+                    WHERE approval_status IN ('PENDING_APPROVAL', 'APPROVED')
+                    """, Long.class)).isEqualTo(2L);
+        }
+    }
+
+    @Test
+    void concurrentLiveProposalsFromDifferentRunsCannotBothCommit() throws Exception {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "race", "a");
+            UUID first = insertRun(jdbc, job, 1);
+            UUID second = insertRun(jdbc, job, 2);
+            assertConcurrentConflict(context, PROPOSAL_INSERT, first, second, job, "uq_live_proposal");
+            assertThat(jdbc.queryForList("SELECT run_id FROM proposed_actions", UUID.class)).containsExactly(first);
+        }
+    }
+
+    private static UUID insertProposal(JdbcTemplate jdbc, UUID run, UUID job, String status) {
+        return jdbc.queryForObject("""
+                INSERT INTO proposed_actions (run_id, job_id, approval_status) VALUES (?, ?, ?) RETURNING id
+                """, UUID.class, run, job, status);
+    }
+
+    private static final String EXEC_INSERT = """
+            INSERT INTO action_executions (proposal_id, action_type, execution_key, payload_json)
+            VALUES (?, ?, ?, ?::jsonb)
+            """;
+
+    @Test
+    void executionDefaultsPayloadAndIndependentUniqueKeys() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "actions", "a");
+            // These synthetic rows exercise storage only. Approval authorization belongs to M7.
+            UUID proposal = insertProposal(jdbc, insertRun(jdbc, job, 1), job, "EXECUTED");
+            UUID other = insertProposal(jdbc, insertRun(jdbc, job, 2), job, "APPROVED");
+            String key = proposal + ":APPLY_LABELS";
+            var row = jdbc.queryForMap(EXEC_INSERT + """
+                    RETURNING id, status, attempt_count, max_attempts, lease_version, created_at, updated_at,
+                        next_run_at, locked_by, locked_until, last_heartbeat_at, external_ref, last_error, error_class,
+                        payload_json #>> '{action,labels,1}' AS label, execution_key
+                    """, proposal, "APPLY_LABELS", key, "{\"action\":{\"labels\":[\"bug\",\"review\"]}}");
+            assertThat(row.get("id")).isInstanceOf(UUID.class);
+            assertThat(row).containsEntry("status", "PENDING").containsEntry("attempt_count", 0)
+                    .containsEntry("max_attempts", 4).containsEntry("lease_version", 0L)
+                    .containsEntry("label", "review").containsEntry("execution_key", key);
+            assertThat(row.get("created_at")).isNotNull().isEqualTo(row.get("updated_at")).isEqualTo(row.get("next_run_at"));
+            for (String field : List.of("locked_by", "locked_until", "last_heartbeat_at", "external_ref",
+                    "last_error", "error_class")) {
+                assertThat(row).containsEntry(field, null);
+            }
+            rejected(() -> jdbc.update(EXEC_INSERT, other, "APPLY_LABELS", key, "{}"), "23505", "uq_exec_key");
+            rejected(() -> jdbc.update(EXEC_INSERT, proposal, "APPLY_LABELS", "different", "{}"),
+                    "23505", "uq_exec_proposal_action");
+            rejected(() -> jdbc.update(EXEC_INSERT, UUID.randomUUID(), "POST_COMMENT", "missing", "{}"),
+                    "23503", "fk_exec_proposal");
+            rejected(() -> jdbc.update(EXEC_INSERT, null, "POST_COMMENT", "missing", "{}"), "23502", null);
+            rejected(() -> jdbc.update(EXEC_INSERT, proposal, "INVALID", "invalid", "{}"), "23514", "ck_exec_action_type");
+            for (String blank : List.of("", " \t\n")) {
+                rejected(() -> jdbc.update(EXEC_INSERT, proposal, "POST_COMMENT", blank, "{}"),
+                        "23514", "ck_exec_key_nonblank");
+            }
+            String comment = proposal + ":POST_COMMENT";
+            rejected(() -> jdbc.update(EXEC_INSERT, proposal, "POST_COMMENT", comment, null), "23502", null);
+            rejected(() -> jdbc.update(EXEC_INSERT, proposal, "POST_COMMENT", comment, "null"),
+                    "23514", "ck_exec_payload_not_json_null");
+            assertThat(jdbc.update(EXEC_INSERT, proposal, "POST_COMMENT", comment, "{}")).isOne();
+            assertThat(jdbc.update(EXEC_INSERT, other, "APPLY_LABELS", other + ":APPLY_LABELS", "{}")).isOne();
+            rejected(() -> jdbc.update("DELETE FROM proposed_actions WHERE id = ?", proposal),
+                    "23503", "fk_exec_proposal");
+        }
+    }
+
+    @Test
+    void executionBudgetAndOwnershipAllowExpiredClaimsAndIndependentFencing() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID job = insertRunFixtureJob(jdbc, "fencing", "a");
+            UUID proposal = insertProposal(jdbc, insertRun(jdbc, job, 1), job, "APPROVED");
+            UUID id = jdbc.queryForObject(EXEC_INSERT + " RETURNING id", UUID.class,
+                    proposal, "POST_COMMENT", proposal + ":POST_COMMENT", "{}");
+            Map.of("attempt_count = -1", "attempt_budget", "max_attempts = 0", "attempt_budget",
+                    "attempt_count = 5", "attempt_budget", "lease_version = -1", "lease_version",
+                    "updated_at = created_at - interval '1s'", "update_order", "status = 'STALE'", "status",
+                    "status = 'SKIPPED'", "status", "status = 'PROCESSING'", "lease_ownership")
+                    .forEach((assignment, check) -> rejectExecutionUpdate(jdbc, id, assignment, check));
+            assertThat(jdbc.update("""
+                    UPDATE action_executions SET status = 'PROCESSING', attempt_count = max_attempts,
+                        lease_version = 3000000000, locked_by = 'fixture', locked_until = now() - interval '1s',
+                        last_heartbeat_at = now() - interval '2s' WHERE id = ?
+                    """, id)).isOne();
+            assertThat(jdbc.queryForObject("""
+                    SELECT lease_version FROM action_executions WHERE id = ? AND locked_until < now()
+                    """, Long.class, id)).isEqualTo(3000000000L);
+            for (String change : List.of("lease_version = 0", "locked_by = NULL", "locked_by = '  '",
+                    "locked_until = NULL", "last_heartbeat_at = NULL", "status = 'SUCCEEDED'")) {
+                rejectExecutionUpdate(jdbc, id, change, "lease_ownership");
+            }
+            for (String status : List.of("PENDING", "RETRY_WAIT", "SUCCEEDED", "DEAD_LETTER")) {
+                assertThat(jdbc.update("""
+                        UPDATE action_executions SET status = ?, locked_by = NULL, locked_until = NULL,
+                            last_heartbeat_at = NULL WHERE id = ?
+                        """, status, id)).isOne();
+                for (String change : List.of("locked_by = 'fixture'", "locked_until = now()", "last_heartbeat_at = now()")) {
+                    rejectExecutionUpdate(jdbc, id, change, "lease_ownership");
+                }
+            }
+        }
+    }
+
+    private static void rejectExecutionUpdate(JdbcTemplate jdbc, UUID id, String assignment, String check) {
+        rejected(() -> jdbc.update("UPDATE action_executions SET " + assignment + " WHERE id = ?", id),
+                "23514", "ck_exec_" + check);
+    }
+
     private static final String INVOCATION_INSERT = """
             INSERT INTO tool_invocations (run_id, step_index, tool_name, success) VALUES (?, ?, ?, ?)
             """;
@@ -657,7 +838,11 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "3", "script", "V3__triage_runs.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "4", "script", "V4__tool_invocations.sql", "success", true)));
+                        "version", "4", "script", "V4__tool_invocations.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "5", "script", "V5__proposed_actions.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "6", "script", "V6__action_executions.sql", "success", true)));
         return history;
     }
 
@@ -666,7 +851,9 @@ class TriageAgentApplicationIT {
                 SELECT to_regclass('public.webhook_deliveries')::oid AS deliveries,
                        to_regclass('public.triage_jobs')::oid AS jobs,
                        to_regclass('public.triage_runs')::oid AS runs,
-                       to_regclass('public.tool_invocations')::oid AS invocations
+                       to_regclass('public.tool_invocations')::oid AS invocations,
+                       to_regclass('public.proposed_actions')::oid AS proposals,
+                       to_regclass('public.action_executions')::oid AS executions
                 """);
         assertThat(identity.values()).doesNotContainNull();
         return identity;
@@ -694,10 +881,60 @@ class TriageAgentApplicationIT {
                 processing, processing);
     }
 
-    private static void insertJob(Connection connection, UUID delivery, String key) throws SQLException {
-        try (var statement = connection.prepareStatement(JOB_INSERT)) {
-            statement.setObject(1, delivery);
-            statement.setString(2, key);
+    private static void assertConcurrentConflict(ConfigurableApplicationContext context, String sql,
+                                                 UUID firstId, UUID secondId, Object shared,
+                                                 String constraint) throws Exception {
+        var jdbc = jdbc(context);
+        var dataSource = context.getBean(DataSource.class);
+        try (var first = dataSource.getConnection(); var second = dataSource.getConnection()) {
+            first.setAutoCommit(false);
+            second.setAutoCommit(false);
+            int firstPid = first.unwrap(PGConnection.class).getBackendPID();
+            int secondPid = second.unwrap(PGConnection.class).getBackendPID();
+            assertThat(firstPid).isNotEqualTo(secondPid);
+            try (var initial = first.createStatement(); var bound = second.createStatement()) {
+                initial.execute("SET LOCAL statement_timeout = '10s'");
+                bound.execute("SET LOCAL statement_timeout = '10s'");
+            }
+            var inserter = Executors.newSingleThreadExecutor();
+            try {
+                insertPair(first, sql, firstId, shared);
+                Future<PSQLException> contender = inserter.submit(() -> {
+                    try {
+                        insertPair(second, sql, secondId, shared);
+                        second.commit();
+                        throw new AssertionError("Both competing inserts committed");
+                    } catch (PSQLException failure) {
+                        second.rollback();
+                        return failure;
+                    }
+                });
+                await("the second insert to wait on the first PostgreSQL transaction", Duration.ofSeconds(5),
+                        () -> Boolean.TRUE.equals(jdbc.queryForObject(
+                                "SELECT ? = ANY(pg_blocking_pids(?))", Boolean.class, firstPid, secondPid)));
+                first.commit();
+                var conflict = contender.get(10, TimeUnit.SECONDS);
+                assertThat(conflict.getSQLState()).isEqualTo("23505");
+                assertThat(conflict.getServerErrorMessage().getConstraint()).isEqualTo(constraint);
+            } finally {
+                // Release PostgreSQL's lock before joining the contender or closing its connection.
+                try {
+                    first.rollback();
+                } finally {
+                    inserter.shutdown();
+                    if (!inserter.awaitTermination(12, TimeUnit.SECONDS)) {
+                        inserter.shutdownNow();
+                        throw new AssertionError("Concurrent insert did not terminate");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void insertPair(Connection connection, String sql, UUID id, Object shared) throws SQLException {
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, id);
+            statement.setObject(2, shared);
             statement.executeUpdate();
         }
     }

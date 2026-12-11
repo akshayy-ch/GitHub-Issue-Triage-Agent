@@ -48,6 +48,7 @@ Desktop.ini
 $RECYCLE.BIN/
 
 # Environment files and local credentials
+/scripts/local-start.ps1
 .env
 .env.*
 *.env

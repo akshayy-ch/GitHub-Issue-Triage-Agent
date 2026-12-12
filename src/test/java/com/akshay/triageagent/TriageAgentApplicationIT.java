@@ -33,6 +33,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationInitializer;
@@ -60,6 +61,7 @@ import org.postgresql.PGConnection;
 import org.postgresql.util.PSQLException;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -124,6 +126,8 @@ class TriageAgentApplicationIT {
                 assertThat(readValue(connection, "SHOW server_version_num", String.class)).isEqualTo("160016");
                 assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isFalse();
                 assertSuccessfulMigrations(jdbc(context));
+                tableIdentity(jdbc(context));
+                assertThat(context.getBean(Flyway.class).getConfiguration().isValidateOnMigrate()).isTrue();
             }
             assertExternalClientsInactive(context);
             URI base = apiAddress(context);
@@ -140,6 +144,12 @@ class TriageAgentApplicationIT {
     @ParameterizedTest
     @EnumSource(value = RuntimeRole.class, names = {"WORKER", "EXECUTOR"})
     void nonWebRoleStartsWithoutRunningMigrations(RuntimeRole role) throws SQLException {
+        List<Map<String, Object>> history;
+        Map<String, Object> identity;
+        try (var api = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            history = assertSuccessfulMigrations(jdbc(api));
+            identity = tableIdentity(jdbc(api));
+        }
         try (var context = application(role, TEST_PASSWORD)
                 .run("--spring.flyway.enabled=true", "--spring.main.web-application-type=servlet")) {
             assertThat(context.isActive()).isTrue();
@@ -150,13 +160,10 @@ class TriageAgentApplicationIT {
             assertThat(context.getBeansOfType(FlywayMigrationInitializer.class)).isEmpty();
             try (var connection = context.getBean(DataSource.class).getConnection()) {
                 assertThat(readValue(connection, "SELECT 1", Integer.class)).isEqualTo(1);
-                assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isTrue();
-                assertThat(readValue(connection, """
-                        SELECT NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public'
-                          AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations',
-                                            'proposed_actions', 'action_executions'))
-                        """, Boolean.class)).isTrue();
+                assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isFalse();
             }
+            assertThat(assertSuccessfulMigrations(jdbc(context))).isEqualTo(history);
+            assertThat(tableIdentity(jdbc(context))).isEqualTo(identity);
             assertExternalClientsInactive(context);
             assertThat(context.getBean(CredentialProperties.class).githubExecutionToken()).isNullOrEmpty();
             assertThat(Arrays.stream(context.getBeanDefinitionNames()).noneMatch(name -> {
@@ -164,6 +171,167 @@ class TriageAgentApplicationIT {
                         return type != null && (type.getPackageName().startsWith("com.akshay.triageagent.github")
                                 || type.getPackageName().startsWith("com.akshay.triageagent.execution"));
                     })).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RuntimeRole.class, names = {"WORKER", "EXECUTOR"})
+    void emptyDatabaseTimesOutWithoutCreatingSchema(RuntimeRole role) {
+        assertSchemaTimeout(role);
+        assertUnmigrated(fixtureJdbc());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RuntimeRole.class, names = {"WORKER", "EXECUTOR"})
+    void genuinePrefixRemainsUnchangedWhileRoleWaits(RuntimeRole role) {
+        var jdbc = fixtureJdbc();
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).target("3").load();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(3);
+        var history = jdbc.queryForList("SELECT * FROM public.flyway_schema_history ORDER BY installed_rank");
+        assertThat(history).extracting(row -> row.get("version")).containsExactly("1", "2", "3");
+        assertSchemaTimeout(role);
+        assertThat(jdbc.queryForList("SELECT * FROM public.flyway_schema_history ORDER BY installed_rank"))
+                .isEqualTo(history);
+        assertThat(jdbc.queryForObject("""
+                SELECT to_regclass('public.tool_invocations') IS NULL AND to_regclass('public.proposed_actions') IS NULL
+                    AND to_regclass('public.action_executions') IS NULL
+                """, Boolean.class)).isTrue();
+    }
+
+    @Test
+    void emptyHistoryIsIncomplete(@TempDir Path emptyMigrations) {
+        var jdbc = fixtureJdbc();
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource())
+                .locations("filesystem:" + emptyMigrations.toAbsolutePath()).load();
+        assertThat(flyway.migrate().migrationsExecuted).isZero();
+        assertThat(jdbc.queryForList("SELECT * FROM public.flyway_schema_history")).isEmpty();
+        assertSchemaTimeout(RuntimeRole.EXECUTOR);
+        assertThat(jdbc.queryForList("SELECT * FROM public.flyway_schema_history")).isEmpty();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RuntimeRole.class, names = {"WORKER", "EXECUTOR"})
+    void waitingRoleObservesApiMigrations(RuntimeRole role, CapturedOutput output) throws Exception {
+        var launcher = Executors.newSingleThreadExecutor();
+        try {
+            var waiting = launcher.submit(() -> {
+                try (var context = application(role, TEST_PASSWORD).run(
+                        "--triage.startup.database-timeout=30s", "--triage.startup.retry-interval=150ms")) {
+                    assertThat(context.getBeansOfType(Flyway.class)).isEmpty();
+                    return assertSuccessfulMigrations(jdbc(context));
+                }
+            });
+            String signal = "Waiting for required database schema for " + role;
+            await("authenticated schema wait", Duration.ofSeconds(10),
+                    () -> output.getAll().contains(signal) || waiting.isDone());
+            assertThat(output.getAll()).contains(signal);
+            assertUnmigrated(fixtureJdbc());
+            assertThat(waiting.isDone()).isFalse();
+            try (var api = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+                assertThat(api.getBeansOfType(FlywayMigrationInitializer.class)).hasSize(1);
+                var applied = assertSuccessfulMigrations(jdbc(api));
+                assertThat(waiting.get(35, TimeUnit.SECONDS)).isEqualTo(applied);
+                assertThat(output.getAll()).containsOnlyOnce("Required schema readiness verified for " + role);
+            }
+        } finally {
+            launcher.shutdownNow();
+            assertThat(launcher.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void schemaInspectionWorksWithReadOnlyTransactionsOutsidePublicSearchPath() throws SQLException {
+        migrateThroughApi();
+        var jdbc = fixtureJdbc();
+        var history = assertSuccessfulMigrations(jdbc);
+        var identity = tableIdentity(jdbc);
+        try (var context = application(RuntimeRole.WORKER, TEST_PASSWORD).run(
+                "--spring.datasource.url=" + jdbcUrl + "&currentSchema=pg_catalog&options=-c%20default_transaction_read_only=on",
+                "--triage.startup.database-timeout=5s", "--triage.startup.retry-interval=100ms");
+             var connection = context.getBean(DataSource.class).getConnection()) {
+            assertThat(readValue(connection, "SHOW transaction_read_only", String.class)).isEqualTo("on");
+            assertThat(readValue(connection, "SELECT current_schema()", String.class)).isEqualTo("pg_catalog");
+        }
+        assertThat(assertSuccessfulMigrations(jdbc)).isEqualTo(history);
+        assertThat(tableIdentity(jdbc)).isEqualTo(identity);
+    }
+
+    @Test
+    void historyPermissionDeniedIsTerminalAndSanitized(CapturedOutput output) {
+        migrateThroughApi();
+        // The fixture superuser can assume this built-in role, which has no history SELECT grant.
+        assertThatThrownBy(() -> launchExpectingFailure(RuntimeRole.EXECUTOR,
+                "--spring.datasource.url=" + jdbcUrl + "&options=-c%20role=pg_read_all_settings",
+                "--triage.startup.database-timeout=10s"))
+                .hasMessageContaining("phase=SCHEMA").hasMessageContaining("sqlState=42501")
+                .hasMessageContaining("retryable=false").hasNoCause();
+        assertThat(output.getAll()).doesNotContain("permission denied for table", RETRY_MESSAGE, TEST_PASSWORD);
+    }
+
+    // Corrupt only this invocation's disposable database. Never alter application migration resources.
+    @ParameterizedTest(name = "incompatible schema fixture {index}")
+    @ValueSource(strings = {
+            "UPDATE public.flyway_schema_history SET success = false WHERE version = '4'",
+            "DELETE FROM public.flyway_schema_history WHERE version = '3'",
+            "UPDATE public.flyway_schema_history SET version = '2' WHERE version = '3'",
+            "UPDATE public.flyway_schema_history SET script = 'fixture-untrusted-marker' WHERE version = '2'",
+            "UPDATE public.flyway_schema_history SET installed_rank = 9 WHERE version = '2'",
+            """
+            INSERT INTO public.flyway_schema_history
+                (installed_rank, version, description, type, script, installed_by, execution_time, success)
+            VALUES (7, '7', 'future', 'SQL', 'V7__future.sql', 'fixture', 1, true)
+            """,
+            "DROP TABLE public.action_executions",
+            "ALTER TABLE public.flyway_schema_history DROP COLUMN script",
+            "ALTER TABLE public.flyway_schema_history ALTER COLUMN success TYPE text USING success::text",
+            "ALTER TABLE public.flyway_schema_history RENAME TO original; CREATE VIEW public.flyway_schema_history AS SELECT * FROM public.original",
+            "ALTER TABLE public.action_executions RENAME TO original; CREATE VIEW public.action_executions AS SELECT * FROM public.original"
+    })
+    void incompatibleSchemaFailsImmediately(String corruption, CapturedOutput output) {
+        migrateThroughApi();
+        fixtureJdbc().execute(corruption);
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> launchExpectingFailure(RuntimeRole.WORKER, "--triage.startup.database-timeout=20s"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Required database schema is incompatible or has failed migrations").hasNoCause();
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(10));
+        assertThat(output.getAll()).doesNotContain("fixture-untrusted-marker", TEST_PASSWORD, RETRY_MESSAGE,
+                "Waiting for required database schema");
+    }
+
+    private void migrateThroughApi() {
+        try (var api = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            assertSuccessfulMigrations(jdbc(api));
+        }
+    }
+
+    private JdbcTemplate fixtureJdbc() {
+        // Some fixtures connect before any Boot context has established UTC.
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+        return new JdbcTemplate(new DriverManagerDataSource(jdbcUrl, POSTGRES.getUsername(), TEST_PASSWORD));
+    }
+
+    private static void assertUnmigrated(JdbcTemplate jdbc) {
+        assertThat(jdbc.queryForObject(HISTORY_MISSING, Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("""
+                SELECT NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public'
+                    AND tablename IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations',
+                                      'proposed_actions', 'action_executions'))
+                """, Boolean.class)).isTrue();
+    }
+
+    private void assertSchemaTimeout(RuntimeRole role) {
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> launchExpectingFailure(role, "--spring.flyway.enabled=true",
+                "--triage.startup.database-timeout=2s", "--triage.startup.retry-interval=150ms"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Required database schema readiness timed out").hasNoCause();
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isBetween(Duration.ofSeconds(2), Duration.ofSeconds(12));
+    }
+
+    private void launchExpectingFailure(RuntimeRole role, String... args) {
+        try (var ignored = application(role, TEST_PASSWORD).run(args)) {
+            throw new AssertionError("Startup unexpectedly succeeded");
         }
     }
 
@@ -223,6 +391,7 @@ class TriageAgentApplicationIT {
 
     @Test
     void temporarilyUnavailableDatabaseAllowsTheWaitingWorkerToStart(CapturedOutput output) throws Exception {
+        migrateThroughApi();
         var launcher = Executors.newSingleThreadExecutor();
         try {
             Future<Integer> result;
@@ -242,11 +411,13 @@ class TriageAgentApplicationIT {
             assertThat(result.get(40, TimeUnit.SECONDS)).isEqualTo(1);
         } finally {
             launcher.shutdownNow();
+            assertThat(launcher.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
 
     @Test
     void startsFromAsiaCalcuttaAndOpensRealUtcDatabaseSessions() throws SQLException {
+        migrateThroughApi();
         System.setProperty("user.timezone", "Asia/Calcutta");
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Calcutta"));
         assertThat(TimeZone.getDefault().getID()).isEqualTo("Asia/Calcutta");

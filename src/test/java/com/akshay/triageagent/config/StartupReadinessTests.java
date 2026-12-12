@@ -30,7 +30,7 @@ class StartupReadinessTests {
     private final StartupReadiness readiness = new StartupReadiness();
 
     @Test
-    void succeedsImmediatelyForM0WithoutInspectingMigrationHistory() throws SQLException {
+    void apiChecksConnectivityWithoutInspectingMigrationHistory() throws SQLException {
         var connection = mock(Connection.class);
         var statement = mock(Statement.class);
         var result = mock(ResultSet.class);
@@ -50,7 +50,7 @@ class StartupReadinessTests {
             return connection;
         });
 
-        readiness.await(RuntimeRole.WORKER, SETTINGS, probe);
+        readiness.await(RuntimeRole.API, SETTINGS, probe);
 
         var ordered = inOrder(statement, result, connection);
         ordered.verify(statement).setQueryTimeout(1);
@@ -272,7 +272,7 @@ class StartupReadinessTests {
         assertThatThrownBy(() -> readiness.await(RuntimeRole.EXECUTOR, SETTINGS, budget -> {
             checks.incrementAndGet();
             return FAILED;
-        })).hasMessage("Required database migration failed");
+        })).hasMessage("Required database schema is incompatible or has failed migrations");
         assertThat(checks).hasValue(1);
     }
 

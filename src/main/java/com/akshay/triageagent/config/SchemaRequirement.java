@@ -5,7 +5,7 @@ import java.sql.SQLException;
 
 @FunctionalInterface
 interface SchemaRequirement {
-    // M0 has no application migrations. M1 supplies a read-only version and migration-success check.
+    // API must reach context refresh to run Flyway on an empty database.
     SchemaRequirement NONE = connection -> State.READY;
 
     State inspect(Connection connection) throws SQLException;

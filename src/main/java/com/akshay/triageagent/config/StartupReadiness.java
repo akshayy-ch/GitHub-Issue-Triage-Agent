@@ -39,12 +39,12 @@ final class StartupReadiness {
                     switch (state) {
                         case READY -> {
                             LOG.info("Authenticated PostgreSQL readiness verified for {}", role);
-                            if (reportedSchemaWait) {
+                            if (role != RuntimeRole.API) {
                                 LOG.info("Required schema readiness verified for {}", role);
                             }
                             return;
                         }
-                        case FAILED -> throw new IllegalStateException("Required database migration failed");
+                        case FAILED -> throw new IllegalStateException("Required database schema is incompatible or has failed migrations");
                         case INCOMPLETE -> {
                             schemaPending = true;
                             if (!reportedSchemaWait) {

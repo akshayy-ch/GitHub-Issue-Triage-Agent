@@ -244,10 +244,14 @@ class RuntimeRoleIsolationTests {
     }
 
     static void useTestProbe(SpringApplication application, StartupReadiness.Probe probe) {
+        useTestInitializer(application, new DatabaseStartupInitializer((database, schema) -> probe));
+    }
+
+    static void useTestInitializer(SpringApplication application, DatabaseStartupInitializer initializer) {
         var initializers = new java.util.ArrayList<>(application.getInitializers());
         assertThat(initializers.stream().filter(DatabaseStartupInitializer.class::isInstance).count()).isEqualTo(1);
         initializers.removeIf(DatabaseStartupInitializer.class::isInstance);
-        initializers.add(new DatabaseStartupInitializer(database -> probe));
+        initializers.add(initializer);
         application.setInitializers(initializers);
     }
 

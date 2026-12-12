@@ -2,7 +2,7 @@ package com.akshay.triageagent.config;
 
 import java.util.List;
 import java.util.TimeZone;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 
 import jakarta.validation.Validation;
 import org.slf4j.Logger;
@@ -29,13 +29,13 @@ public final class DatabaseStartupInitializer implements ApplicationContextIniti
             "spring.flyway.url", "spring.flyway.user", "spring.flyway.password"
     );
 
-    private final Function<DataSourceProperties, StartupReadiness.Probe> probeFactory;
+    private final BiFunction<DataSourceProperties, SchemaRequirement, StartupReadiness.Probe> probeFactory;
 
     public DatabaseStartupInitializer() {
-        this(database -> new JdbcReadinessProbe(database, SchemaRequirement.NONE));
+        this(JdbcReadinessProbe::new);
     }
 
-    DatabaseStartupInitializer(Function<DataSourceProperties, StartupReadiness.Probe> probeFactory) {
+    DatabaseStartupInitializer(BiFunction<DataSourceProperties, SchemaRequirement, StartupReadiness.Probe> probeFactory) {
         this.probeFactory = probeFactory;
     }
 
@@ -64,14 +64,16 @@ public final class DatabaseStartupInitializer implements ApplicationContextIniti
             throw new IllegalStateException("spring.datasource configuration could not be bound");
         }
         DatabaseConfiguration.requireExplicitConnection(database);
-        var probe = probeFactory.apply(database);
+        SchemaRequirement schema = switch (role) {
+            case API -> SchemaRequirement.NONE;
+            case WORKER, EXECUTOR -> new FlywaySchemaRequirement();
+        };
+        var probe = probeFactory.apply(database, schema);
         var readiness = new StartupReadiness();
         readiness.await(role, startup, probe);
         if (role == RuntimeRole.API) {
             HealthIndicator health = () -> readiness.healthy(probe) ? Health.up().build() : Health.down().build();
             context.getBeanFactory().registerSingleton("postgresHealthIndicator", health);
-        } else {
-            LOG.info("No application schema migrations are required in M0 for {}", role);
         }
         context.addApplicationListener(event -> {
             if (event instanceof ApplicationReadyEvent ready && ready.getApplicationContext() == context) {

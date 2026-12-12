@@ -37,10 +37,17 @@ class ApplicationReadinessTests {
         var probed = new AtomicBoolean();
         var migrated = new AtomicBoolean();
         var app = application(Map.of("TRIAGE_RUNTIME_ROLE", role));
-        useTestProbe(app, budget -> {
-            probed.set(true);
-            return SchemaRequirement.State.READY;
-        });
+        RuntimeRoleIsolationTests.useTestInitializer(app, new DatabaseStartupInitializer((database, schema) -> {
+            if (migrates) {
+                assertThat(schema).isSameAs(SchemaRequirement.NONE);
+            } else {
+                assertThat(schema).isInstanceOf(FlywaySchemaRequirement.class);
+            }
+            return budget -> {
+                probed.set(true);
+                return SchemaRequirement.State.READY;
+            };
+        }));
         app.addInitializers(context -> {
             var beans = (GenericApplicationContext) context;
             beans.registerBean(DataSource.class, () -> mock(DataSource.class));

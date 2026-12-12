@@ -484,6 +484,92 @@ class TriageAgentApplicationIT {
     }
 
     @Test
+    void installedCatalogAndPsqlExposeTheMigrationContract() throws Exception {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            DatabaseCatalogAssertions.verifyTables(jdbc);
+            DatabaseCatalogAssertions.verifyForeignKeys(jdbc);
+            DatabaseCatalogAssertions.verifyIndexes(jdbc);
+
+            String database = jdbc.queryForObject("SELECT current_database()", String.class);
+            var describe = POSTGRES.execInContainer("psql", "-X", "-w", "-v", "ON_ERROR_STOP=1",
+                    "-U", POSTGRES.getUsername(), "-d", database, "-c", "\\d triage_jobs");
+            assertThat(describe.getExitCode()).as("psql job description").isZero();
+            assertThat(describe.getStdout()).contains("triage_jobs_pkey", "uq_active_job", "idx_jobs_due",
+                    "idx_jobs_leases", "idx_jobs_delivery");
+        }
+    }
+
+    @Test
+    void storesAndRetrievesOneReviewedIssueAcrossAllSixTables() {
+        try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
+            var jdbc = jdbc(context);
+            UUID delivery = insertDelivery(jdbc, "fixture-chain", "issues", "opened", 42);
+            UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "c".repeat(64));
+            long token = 3000000000L;
+            // Synthetic row images only. No claim, authorization, approval or dispatch algorithm.
+            jdbc.update("""
+                    UPDATE triage_jobs SET status = 'PROCESSING', attempt_count = 1, lease_version = ?,
+                        locked_by = 'fixture', locked_until = now() + interval '1 minute', last_heartbeat_at = now()
+                    WHERE id = ?
+                    """, token, job);
+            UUID run = insertRun(jdbc, job, token);
+            jdbc.update("""
+                    UPDATE triage_runs SET issue_title = 'Fixture issue', issue_body = 'Synthetic body',
+                        model_name = 'fixture-model', prompt_version = 'v1', commit_sha = repeat('a', 40),
+                        estimated_cost_usd = 0.012345 WHERE id = ?
+                    """, run);
+            jdbc.update(INVOCATION_INSERT, run, 1, "second", true);
+            jdbc.update(INVOCATION_INSERT, run, 0, "first", true);
+            jdbc.update("""
+                    UPDATE triage_runs SET status = 'AWAITING_APPROVAL', termination_reason = 'COMPLETED',
+                        completed_at = now() WHERE id = ?
+                    """, run);
+            UUID proposal = insertProposal(jdbc, run, job, "PENDING_APPROVAL");
+            jdbc.update("""
+                    UPDATE triage_jobs SET status = 'SUCCEEDED', locked_by = NULL, locked_until = NULL,
+                        last_heartbeat_at = NULL, updated_at = now() WHERE id = ?
+                    """, job);
+            jdbc.update("""
+                    UPDATE proposed_actions SET revision = 2, approval_status = 'APPROVED',
+                        reviewed_by_github_id = 4000000000, reviewed_by = 'fixture', reviewed_at = now(),
+                        proposed_labels = ARRAY['draft'], final_labels = ARRAY['bug','review'],
+                        draft_comment = 'draft', final_comment = 'reviewed', issue_snapshot_hash = repeat('a',64),
+                        approved_manifest_hash = repeat('b',64), updated_at = now() WHERE id = ?
+                    """, proposal);
+            jdbc.update(EXEC_INSERT, proposal, "APPLY_LABELS", proposal + ":APPLY_LABELS",
+                    "{\"labels\":[\"bug\",\"review\"]}");
+            jdbc.update(EXEC_INSERT, proposal, "POST_COMMENT", proposal + ":POST_COMMENT",
+                    "{\"comment\":\"reviewed\"}");
+
+            // A failed parent delete must leave both the cascading children and protected history intact.
+            rejected(() -> jdbc.update("DELETE FROM triage_runs WHERE id = ?", run), "23503", "fk_proposals_run_job");
+            var rows = jdbc.queryForList("""
+                    SELECT d.id AS delivery, j.id AS job, r.id AS run, p.id AS proposal, e.id AS execution,
+                        r.lease_version, p.reviewed_by_github_id, r.estimated_cost_usd, e.action_type,
+                        (SELECT string_agg(i.tool_name, ',' ORDER BY i.step_index)
+                         FROM tool_invocations i WHERE i.run_id = r.id) AS tools,
+                        CASE e.action_type WHEN 'APPLY_LABELS' THEN e.payload_json->'labels' = to_jsonb(p.final_labels)
+                            ELSE e.payload_json->>'comment' = p.final_comment END AS matches_review
+                    FROM webhook_deliveries d JOIN triage_jobs j ON j.delivery_id = d.id
+                    JOIN triage_runs r ON r.job_id = j.id
+                    JOIN proposed_actions p ON (p.run_id, p.job_id) = (r.id, j.id)
+                    JOIN action_executions e ON e.proposal_id = p.id
+                    WHERE d.delivery_id = 'fixture-chain' AND d.issue_number = r.issue_number
+                        AND d.payload_json->>'fixture' = 'true' AND j.status = 'SUCCEEDED'
+                        AND p.approval_status = 'APPROVED' AND r.completed_at >= r.started_at
+                        AND p.reviewed_at >= p.created_at AND e.status = 'PENDING'
+                    """);
+            assertThat(rows).extracting(row -> row.get("action_type")).containsExactlyInAnyOrder("APPLY_LABELS", "POST_COMMENT");
+            assertThat(rows).extracting(row -> row.get("execution")).doesNotHaveDuplicates().doesNotContainNull();
+            assertThat(rows).allSatisfy(row -> assertThat(row).containsAllEntriesOf(Map.of(
+                    "delivery", delivery, "job", job, "run", run, "proposal", proposal,
+                    "lease_version", token, "reviewed_by_github_id", 4000000000L,
+                    "estimated_cost_usd", new BigDecimal("0.012345"), "tools", "first,second", "matches_review", true)));
+        }
+    }
+
+    @Test
     void constrainsDeliveriesAndPermitsNonIssueEvents() {
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run()) {
             var jdbc = jdbc(context);
@@ -606,6 +692,15 @@ class TriageAgentApplicationIT {
                     SELECT count(DISTINCT idempotency_key) FROM triage_jobs
                     WHERE status IN ('PENDING', 'PROCESSING', 'RETRY_WAIT')
                     """, Long.class)).isEqualTo(10L);
+
+            String released = "a".repeat(64);
+            insertInStatus(jdbc, delivery, released, "PENDING");
+            rejected(() -> insertInStatus(jdbc, delivery, released, "PENDING"), "23505", "uq_active_job");
+            assertThat(jdbc.update("UPDATE triage_jobs SET status = 'SUCCEEDED' WHERE idempotency_key = ?",
+                    released)).isOne();
+            insertInStatus(jdbc, delivery, released, "PENDING");
+            assertThat(jdbc.queryForList("SELECT status FROM triage_jobs WHERE idempotency_key = ?", String.class,
+                    released)).containsExactlyInAnyOrder("SUCCEEDED", "PENDING");
         }
     }
 
@@ -687,6 +782,11 @@ class TriageAgentApplicationIT {
             invalidAssignments.forEach((assignment, constraint) ->
                     rejected(() -> jdbc.update("UPDATE triage_runs SET " + assignment + " WHERE id = ?", run),
                             "23514", constraint));
+            // Constrained NUMERIC rejects infinities during conversion, before the named CHECK.
+            for (String infinity : List.of("Infinity", "-Infinity")) {
+                rejected(() -> jdbc.update("UPDATE triage_runs SET estimated_cost_usd = ?::numeric WHERE id = ?",
+                        infinity, run), "22003", null);
+            }
 
             assertThat(jdbc.update("UPDATE triage_runs SET completed_at = started_at WHERE id = ?", run)).isOne();
             assertThat(jdbc.update("""

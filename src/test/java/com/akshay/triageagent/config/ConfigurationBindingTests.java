@@ -111,10 +111,12 @@ class ConfigurationBindingTests {
     @ParameterizedTest
     @CsvSource({"api", "worker", "executor"})
     void doesNotRequireFutureCredentials(String role) {
-        withRoleAndRepository().withPropertyValues("triage.runtime.role=" + role).run(context -> {
+        String webhook = role.equals("api") ? REDACTION_MARKER : "";
+        withRoleAndRepository().withPropertyValues("triage.runtime.role=" + role,
+                "GITHUB_WEBHOOK_SECRET=" + webhook).run(context -> {
             assertThat(context).hasNotFailed();
             var credentials = context.getBean(CredentialProperties.class);
-            assertThat(credentials.githubWebhookSecret()).isEmpty();
+            assertThat(credentials.githubWebhookSecret()).isEqualTo(webhook);
             assertThat(credentials.githubReadToken()).isEmpty();
             assertThat(credentials.githubExecutionToken()).isEmpty();
             assertThat(credentials.geminiApiKey()).isEmpty();

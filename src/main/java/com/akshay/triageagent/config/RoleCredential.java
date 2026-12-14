@@ -34,9 +34,20 @@ enum RoleCredential {
         }
     }
 
+    void requireWebhookSecret(CredentialProperties credentials, ConfigurableEnvironment environment) {
+        var raw = processValue(environment);
+        if (!StringUtils.hasText(raw) || !raw.equals(value.apply(credentials))) {
+            throw new IllegalStateException("API requires GITHUB_WEBHOOK_SECRET without a property override");
+        }
+    }
+
     private boolean suppliedInProcessEnvironment(ConfigurableEnvironment environment) {
+        return StringUtils.hasText(processValue(environment));
+    }
+
+    private String processValue(ConfigurableEnvironment environment) {
         var source = environment.getPropertySources().get(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
         return source != null && source.getProperty(environmentVariable) instanceof String rawValue
-                && StringUtils.hasText(rawValue);
+                ? rawValue : null;
     }
 }

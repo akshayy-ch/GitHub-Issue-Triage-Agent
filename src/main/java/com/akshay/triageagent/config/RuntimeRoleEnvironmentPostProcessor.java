@@ -115,6 +115,9 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         if (!credentials.isGithubOauthPairComplete()) {
             throw new IllegalStateException("GitHub OAuth client ID and client secret must be supplied together");
         }
+        if (role == RuntimeRole.API) {
+            RoleCredential.WEBHOOK.requireWebhookSecret(credentials, environment);
+        }
     }
 
     private static void requireExplicitDatabase(Binder binder) {

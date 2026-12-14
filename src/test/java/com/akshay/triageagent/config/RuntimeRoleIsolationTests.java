@@ -5,6 +5,7 @@ import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.HashMap;
 import java.util.stream.Stream;
 
 import com.akshay.triageagent.TriageAgentApplication;
@@ -20,6 +21,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.mock.env.MockEnvironment;
@@ -103,7 +106,7 @@ class RuntimeRoleIsolationTests {
 
     @Test
     void acceptsMatchingAndNonRoleProfiles() {
-        var environment = environment().withProperty(ROLE, "api");
+        var environment = apiEnvironment();
         environment.setActiveProfiles("local", "api");
         process(environment);
         assertThat(environment.getActiveProfiles()).containsExactly("local", "api");
@@ -137,7 +140,8 @@ class RuntimeRoleIsolationTests {
     @ParameterizedTest
     @MethodSource("roleCredentials")
     void enforcesEveryRoleCredentialOwner(String role, String credential, String owner) {
-        var environment = environment().withProperty(ROLE, role).withProperty(CREDENTIALS + credential, MARKER);
+        var environment = role.equals("api") ? apiEnvironment() : environment().withProperty(ROLE, role);
+        environment.withProperty(CREDENTIALS + credential, MARKER);
         if (role.equals(owner)) {
             if (credential.startsWith("github-oauth-")) {
                 environment.withProperty(CREDENTIALS + "github-oauth-client-id", MARKER);
@@ -213,6 +217,27 @@ class RuntimeRoleIsolationTests {
                 .map(entry -> Arguments.of(role, entry.getKey(), entry.getValue())));
     }
 
+    @Test
+    void requiresActualApiWebhookSecretAndRejectsShadowing() {
+        for (String value : new String[]{"", " ", MARKER}) {
+            assertRejected(environment().withProperty(ROLE, "api")
+                    .withProperty(CREDENTIALS + "github-webhook-secret", value), "GITHUB_WEBHOOK_SECRET");
+        }
+        assertRejected(apiEnvironment().withProperty(CREDENTIALS + "github-webhook-secret", "other"),
+                "GITHUB_WEBHOOK_SECRET");
+        for (String role : new String[]{"worker", "executor"}) {
+            var env = environment().withProperty(ROLE, role).withProperty(CREDENTIALS + "github-webhook-secret", "");
+            env.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER)));
+            assertRejected(env, "github-webhook-secret is forbidden");
+        }
+    }
+
+    private static MockEnvironment apiEnvironment() {
+        var env = environment().withProperty(ROLE, "api").withProperty(CREDENTIALS + "github-webhook-secret", MARKER);
+        env.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER)));
+        return env;
+    }
+
     private static MockEnvironment environment() {
         return new MockEnvironment()
                 .withProperty("spring.datasource.url", "jdbc:postgresql://localhost:5432/triage")
@@ -223,9 +248,16 @@ class RuntimeRoleIsolationTests {
     static SpringApplication application(Map<String, Object> variables) {
         var application = new SpringApplication(TriageAgentApplication.class);
         useTestProbe(application, budget -> SchemaRequirement.State.READY);
+        var supplied = new HashMap<>(variables);
+        if ("api".equals(supplied.get("TRIAGE_RUNTIME_ROLE"))) {
+            supplied.putIfAbsent("GITHUB_WEBHOOK_SECRET", MARKER);
+            // This isolated role fixture excludes datasource auto-configuration.
+            application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
+                    JdbcTemplate.class, () -> org.mockito.Mockito.mock(JdbcTemplate.class)));
+        }
         var environment = new StandardEnvironment();
         environment.getPropertySources().replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
-                systemEnvironment(variables));
+                systemEnvironment(supplied));
         environment.getPropertySources().replace(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME,
                 new MockPropertySource(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME));
         application.setEnvironment(environment);

@@ -41,7 +41,6 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
-import org.springframework.core.env.StandardEnvironment;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.oauth2.client.registration.ReactiveClientRegistrationRepository;
 import org.testcontainers.DockerClientFactory;
@@ -93,12 +92,7 @@ class TriageAgentApplicationIT {
     void createFreshDatabase() throws Exception {
         previousTimeZoneProperty = System.getProperty("user.timezone");
         previousTimeZone = TimeZone.getDefault();
-        String name = "m0_" + UUID.randomUUID().toString().replace("-", "");
-        // Create the fixture over the container's local socket before bootstrapping the host JVM application.
-        var result = POSTGRES.execInContainer("psql", "-X", "-w", "-v", "ON_ERROR_STOP=1",
-                "-U", POSTGRES.getUsername(), "-d", POSTGRES.getDatabaseName(), "-c", "CREATE DATABASE " + name);
-        assertThat(result.getExitCode()).as("create isolated PostgreSQL database").isZero();
-        jdbcUrl = POSTGRES.getJdbcUrl().replace("/" + POSTGRES.getDatabaseName(), "/" + name);
+        jdbcUrl = PostgresFixture.newDatabase(POSTGRES);
     }
 
     @AfterEach
@@ -158,6 +152,9 @@ class TriageAgentApplicationIT {
             assertThat(context.getEnvironment().getProperty("local.server.port")).isNull();
             assertThat(context.getBeansOfType(Flyway.class)).isEmpty();
             assertThat(context.getBeansOfType(FlywayMigrationInitializer.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.webhook.WebhookController.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.webhook.EnqueueService.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.webhook.HmacSignatureFilter.class)).isEmpty();
             try (var connection = context.getBean(DataSource.class).getConnection()) {
                 assertThat(readValue(connection, "SELECT 1", Integer.class)).isEqualTo(1);
                 assertThat(readValue(connection, HISTORY_MISSING, Boolean.class)).isFalse();
@@ -1223,24 +1220,8 @@ class TriageAgentApplicationIT {
     }
 
     private SpringApplication application(RuntimeRole role, String password) {
-        var application = new SpringApplication(TriageAgentApplication.class);
-        var environment = new StandardEnvironment();
-        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
-        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
-        application.setEnvironment(environment);
-        application.setDefaultProperties(Map.of(
-                "spring.config.location", "classpath:/application.properties",
-                "spring.main.banner-mode", "off",
-                "triage.runtime.role", role.name(),
-                "triage.github.repository.owner", "test-fixtures",
-                "triage.github.repository.name", "triage-fixture",
-                "spring.datasource.url", jdbcUrl,
-                "spring.datasource.username", POSTGRES.getUsername(),
-                "spring.datasource.password", password,
-                "server.address", "127.0.0.1",
-                "server.port", 0
-        ));
-        return application;
+        return PostgresFixture.application(POSTGRES, jdbcUrl, role, password,
+                role == RuntimeRole.API ? UUID.randomUUID().toString() : null);
     }
 
     private static void assertExternalClientsInactive(ConfigurableApplicationContext context) {

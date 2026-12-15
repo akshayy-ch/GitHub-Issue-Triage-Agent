@@ -1225,6 +1225,8 @@ class TriageAgentApplicationIT {
     }
 
     private static void assertExternalClientsInactive(ConfigurableApplicationContext context) {
+        assertThat(context.getBeansOfType(com.akshay.triageagent.queue.QueueWorker.class)).isEmpty();
+        assertThat(context.getBeansOfType(com.akshay.triageagent.queue.TriageProcessor.class)).isEmpty();
         assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
         assertThat(context.getBeansOfType(Client.class)).isEmpty();
         assertThat(context.getBeansOfType(ClientRegistrationRepository.class)).isEmpty();

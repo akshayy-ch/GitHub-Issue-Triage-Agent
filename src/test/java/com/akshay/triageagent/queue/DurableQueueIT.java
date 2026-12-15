@@ -1,0 +1,622 @@
+package com.akshay.triageagent.queue;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+
+import javax.sql.DataSource;
+
+import com.akshay.triageagent.PostgresFixture;
+import com.akshay.triageagent.config.QueueProperties;
+import com.akshay.triageagent.config.RuntimeRole;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+@Testcontainers
+@Isolated
+@Execution(ExecutionMode.SAME_THREAD)
+class DurableQueueIT {
+    private static final String PASSWORD = UUID.randomUUID().toString();
+    @Container
+    private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16.16")
+            .withUsername("queue_fixture").withPassword(PASSWORD)
+            .withEnv("POSTGRES_INITDB_ARGS", "--auth-host=scram-sha-256").withReuse(false);
+    private static final WorkerProperties SETTINGS = new WorkerProperties(true, 2, 50, 1, 1,
+            12, 0, WorkerProperties.Outcome.SUCCESS);
+    private static ConfigurableApplicationContext api;
+    private static JdbcTemplate jdbc;
+    private static JobQueue jobs;
+    private static String url;
+    private static TimeZone zone;
+    private static String zoneName;
+
+    @BeforeAll
+    static void setup() throws Exception {
+        zone = TimeZone.getDefault();
+        zoneName = System.getProperty("user.timezone");
+        url = PostgresFixture.newDatabase(POSTGRES);
+        api = PostgresFixture.application(POSTGRES, url, RuntimeRole.API, PASSWORD, UUID.randomUUID().toString())
+                .run("--triage.worker.enabled=true", "--spring.datasource.hikari.connection-timeout=2000");
+        assertInactive(api);
+        jdbc = new JdbcTemplate(api.getBean(DataSource.class));
+        jdbc.setQueryTimeout(6);
+        jobs = new JobQueue(jdbc, api.getBean(PlatformTransactionManager.class),
+                api.getBean(QueueProperties.class), SETTINGS);
+    }
+
+    private static void assertInactive(ConfigurableApplicationContext context) {
+        for (Class<?> type : List.of(JobQueue.class, QueueWorker.class, TriageProcessor.class, QueueMetrics.class)) {
+            assertThat(context.getBeansOfType(type)).isEmpty();
+        }
+    }
+
+    @AfterAll
+    static void cleanup() {
+        try {
+            if (api != null) {
+                api.close();
+            }
+        } finally {
+            TimeZone.setDefault(zone);
+            if (zoneName == null) {
+                System.clearProperty("user.timezone");
+            } else {
+                System.setProperty("user.timezone", zoneName);
+            }
+        }
+    }
+
+    @BeforeEach
+    void reset() {
+        jdbc.update("DELETE FROM triage_runs");
+        jdbc.update("DELETE FROM triage_jobs");
+        jdbc.update("DELETE FROM webhook_deliveries");
+    }
+
+    private void seed(int count) {
+        jdbc.update("""
+                WITH d AS (INSERT INTO webhook_deliveries(delivery_id,event_type,repo_full_name,issue_number,
+                    payload_hash,payload_json) SELECT gen_random_uuid()::text,'issues','fixture/test',i,
+                    repeat('a',64),'{}'::jsonb FROM generate_series(1,?) i RETURNING id)
+                INSERT INTO triage_jobs(delivery_id,idempotency_key,issue_updated_at,next_run_at)
+                    SELECT id,repeat(md5(id::text),2),now(),now()-interval '1 minute' FROM d
+                """, count);
+    }
+
+    private JobContext claim() {
+        return jobs.claim("test").orElseThrow(() -> new AssertionError(jdbc.queryForList(
+                "SELECT status,attempt_count,max_attempts,next_run_at,clock_timestamp() FROM triage_jobs")));
+    }
+
+    private void expire() {
+        jdbc.update("UPDATE triage_jobs SET locked_until=clock_timestamp()-interval '1 minute' WHERE status='PROCESSING'");
+    }
+
+    private void due() {
+        jdbc.update("UPDATE triage_jobs SET next_run_at=clock_timestamp()-interval '1 minute' WHERE status='RETRY_WAIT'");
+    }
+
+    private int count(String table, String status) {
+        return jdbc.queryForObject("SELECT count(*) FROM " + table + " WHERE status=?", Integer.class, status);
+    }
+
+    private void status(String expected) {
+        assertThat(count("triage_jobs", expected)).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT locked_by IS NULL AND locked_until IS NULL AND last_heartbeat_at IS NULL FROM triage_jobs
+                """, Boolean.class)).isTrue();
+    }
+
+    @RepeatedTest(20)
+    void threeWorkersProcessFiftyJobsExactlyOnce() throws Exception {
+        seed(50);
+        Set<UUID> seen = ConcurrentHashMap.newKeySet();
+        var start = new CyclicBarrier(3);
+        var claimed = new CyclicBarrier(3);
+        var executor = Executors.newFixedThreadPool(3);
+        try {
+            List<Future<Integer>> totals = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                String owner = "worker-" + i;
+                totals.add(executor.submit(() -> {
+                    start.await(5, SECONDS);
+                    int processed = 0;
+                    for (var next = jobs.claim(owner); next.isPresent(); next = jobs.claim(owner)) {
+                        var job = next.get();
+                        if (processed++ == 0) {
+                            claimed.await(5, SECONDS);
+                        }
+                        assertThat(seen.add(job.jobId())).isTrue();
+                        assertThat(job.leaseVersion()).isOne();
+                        jobs.startRun(job);
+                        jobs.complete(job, () -> {});
+                    }
+                    return processed;
+                }));
+            }
+            for (var result : totals) {
+                assertThat(result.get(30, SECONDS)).isPositive();
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
+        }
+        assertThat(seen).hasSize(50);
+        assertThat(count("triage_jobs", "SUCCEEDED")).isEqualTo(50);
+        assertThat(count("triage_runs", "COMPLETED")).isEqualTo(50);
+    }
+
+    @RepeatedTest(20)
+    void abandonedClaimRecoversAndSucceedsWithoutRun() {
+        seed(1);
+        claim();
+        expire();
+        assertThat(jobs.recover()).isOne();
+        status("RETRY_WAIT");
+        var next = claim();
+        assertThat(next.attempt()).isEqualTo(2);
+        jobs.complete(next, () -> {});
+        status("SUCCEEDED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM triage_runs", Integer.class)).isZero();
+    }
+
+    @RepeatedTest(20)
+    void zombieCannotAffectReclaimedJob() {
+        seed(1);
+        var zombie = claim();
+        jobs.startRun(zombie);
+        expire();
+        jobs.recover();
+        var current = claim();
+        jobs.startRun(current);
+        rejectStale(zombie);
+        jobs.complete(current, () -> {});
+        status("SUCCEEDED");
+        assertThat(count("triage_runs", "COMPLETED")).isOne();
+        assertThat(count("triage_runs", "FAILED")).isOne();
+    }
+
+    private void rejectStale(JobContext stale) {
+        assertThatThrownBy(() -> jobs.heartbeat(stale)).isInstanceOf(LostLeaseException.class);
+        assertThatThrownBy(() -> jobs.complete(stale, () -> { throw new AssertionError(); }))
+                .isInstanceOf(LostLeaseException.class);
+        assertThatThrownBy(() -> jobs.fail(stale, new FatalException())).isInstanceOf(LostLeaseException.class);
+        assertThatThrownBy(() -> jobs.startRun(stale)).isInstanceOf(LostLeaseException.class);
+    }
+
+    @RepeatedTest(20)
+    void chargedBackoffAndSanitizedFailure() {
+        seed(1);
+        for (int delay : new int[]{10, 30, 90, 0}) {
+            var job = claim();
+            jobs.startRun(job);
+            jobs.fail(job, new IllegalStateException("sensitive fixture content"));
+            assertThat(jdbc.queryForObject("SELECT last_error FROM triage_jobs", String.class)).isEqualTo("RETRYABLE");
+            if (delay > 0) {
+                status("RETRY_WAIT");
+                assertThat(jdbc.queryForObject("SELECT extract(epoch FROM next_run_at-updated_at) FROM triage_jobs",
+                        Double.class)).isBetween((double) delay, delay * 1.2);
+                due();
+            }
+        }
+        status("DEAD_LETTER");
+        assertThat(count("triage_runs", "FAILED")).isEqualTo(4);
+        assertThat(jdbc.queryForList("SELECT error FROM triage_runs", String.class)).containsOnly("RETRYABLE");
+    }
+
+    @RepeatedTest(20)
+    void fatalFirstAttemptWithoutRun() {
+        seed(1);
+        jobs.fail(claim(), new FatalException());
+        status("DEAD_LETTER");
+        assertThat(jdbc.queryForObject("SELECT attempt_count FROM triage_jobs", Integer.class)).isOne();
+    }
+
+    @RepeatedTest(20)
+    void refundOnceWithoutReusingToken() {
+        seed(1);
+        var job = claim();
+        var throttle = new RateLimitedException(Instant.EPOCH);
+        jobs.fail(job, throttle);
+        status("RETRY_WAIT");
+        assertThatThrownBy(() -> jobs.fail(job, throttle)).isInstanceOf(LostLeaseException.class);
+        assertThat(jdbc.queryForObject("SELECT next_run_at-updated_at=interval '10 seconds' FROM triage_jobs",
+                Boolean.class)).isTrue();
+        due();
+        var next = claim();
+        assertThat(next.attempt()).isOne();
+        assertThat(next.leaseVersion()).isEqualTo(2);
+    }
+
+    @RepeatedTest(20)
+    void liveRenewalAndStoppedHeartbeat() {
+        seed(1);
+        var job = claim();
+        jdbc.update("UPDATE triage_jobs SET locked_until=now()+interval '5 seconds'");
+        jobs.heartbeat(job);
+        assertThat(jdbc.queryForObject("SELECT locked_until > now()+interval '4 minutes' FROM triage_jobs",
+                Boolean.class)).isTrue();
+        assertThat(jobs.recover()).isZero();
+        expire();
+        assertThat(jobs.recover()).isOne();
+    }
+
+    @RepeatedTest(20)
+    void dueRetryOnly() {
+        seed(1);
+        jdbc.update("UPDATE triage_jobs SET status='RETRY_WAIT',next_run_at=now()+interval '1 day'");
+        assertThat(jobs.claim("test")).isEmpty();
+        due();
+        assertThat(claim().attempt()).isOne();
+    }
+
+    @RepeatedTest(20)
+    void poisonJobCannotExceedBudget() {
+        seed(1);
+        for (int i = 1; i <= 4; i++) {
+            assertThat(claim().attempt()).isEqualTo(i);
+            expire();
+            jobs.recover();
+        }
+        status("DEAD_LETTER");
+        assertThat(jobs.claim("test")).isEmpty();
+    }
+
+    @Test
+    void throttleLimitAndExhaustedReadyRows() {
+        seed(1);
+        for (int i = 1; i <= 12; i++) {
+            var job = claim();
+            assertThat(job.leaseVersion()).isEqualTo(i);
+            jobs.fail(job, new RateLimitedException(Instant.parse("2100-01-01T00:00:00Z")));
+            if (i < 12) {
+                assertThat(jdbc.queryForObject("SELECT next_run_at-updated_at=interval '24 hours' FROM triage_jobs",
+                        Boolean.class)).isTrue();
+                due();
+            }
+        }
+        status("DEAD_LETTER");
+        jdbc.update("UPDATE triage_jobs SET status='PENDING', attempt_count=max_attempts");
+        assertThat(jobs.claim("test")).isEmpty();
+        assertThat(jobs.recover()).isOne();
+        status("DEAD_LETTER");
+    }
+
+    @Test
+    void equalityAtDatabaseStatementTimeIsExpired() {
+        assertThat(jdbc.queryForObject("SELECT " + JobQueue.EXPIRED
+                + " FROM (SELECT statement_timestamp() AS locked_until) boundary", Boolean.class)).isTrue();
+    }
+
+    @Test
+    void preReaperExpiryRejectsEveryMutation() {
+        seed(1);
+        var job = claim();
+        expire();
+        rejectStale(job);
+        assertThat(count("triage_runs", "RUNNING")).isZero();
+        assertThat(count("triage_jobs", "PROCESSING")).isOne();
+    }
+
+    @Test
+    void expiryDuringAssociatedWritesRollsBackTheEntireResult() {
+        seed(1);
+        var job = claim();
+        jobs.startRun(job);
+        jdbc.update("UPDATE triage_jobs SET locked_until=clock_timestamp()+interval '1 second'");
+        var writes = new AtomicInteger();
+        assertThatThrownBy(() -> jobs.complete(job, () -> {
+            writes.addAndGet(jdbc.update("UPDATE triage_jobs SET skip_reason='tentative'"));
+            jdbc.execute("SELECT pg_sleep(1.1)");
+            assertThat(jdbc.queryForObject("SELECT locked_until<=clock_timestamp() FROM triage_jobs",
+                    Boolean.class)).isTrue();
+        })).isInstanceOf(LostLeaseException.class);
+        assertThat(writes.get()).isOne();
+        assertThat(jdbc.queryForObject("SELECT skip_reason FROM triage_jobs", String.class)).isNull();
+        assertThat(count("triage_runs", "RUNNING")).isOne();
+        assertThat(jobs.recover()).isOne();
+    }
+
+    @Test
+    void duplicateRunAndAtomicRollback() {
+        seed(1);
+        var job = claim();
+        jobs.startRun(job);
+        assertThatThrownBy(() -> jobs.startRun(job)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jobs.complete(job, () -> {
+            jdbc.update("UPDATE triage_jobs SET skip_reason='discard'");
+            throw new IllegalStateException();
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("SELECT skip_reason FROM triage_jobs", String.class)).isNull();
+        assertThat(count("triage_runs", "RUNNING")).isOne();
+        expire();
+        jdbc.execute("ALTER TABLE triage_runs ADD CONSTRAINT reject_recovery CHECK(status <> 'FAILED')");
+        try {
+            assertThatThrownBy(jobs::recover).isInstanceOf(DataIntegrityViolationException.class);
+            assertThat(count("triage_jobs", "PROCESSING")).isOne();
+            assertThat(count("triage_runs", "RUNNING")).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE triage_runs DROP CONSTRAINT reject_recovery");
+        }
+    }
+
+    private static void await(BooleanSupplier condition) throws InterruptedException {
+        long end = System.nanoTime() + SECONDS.toNanos(8);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > end) {
+                throw new AssertionError("Timed out awaiting queue state");
+            }
+            Thread.sleep(15);
+        }
+    }
+
+    private int waitingFor(int pid) {
+        return jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",
+                Integer.class, pid);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"renew", "complete", "run", "fail"})
+    void rowLockWaitCannotExtendAuthority(String action) throws Exception {
+        seed(1);
+        var job = claim();
+        var executor = Executors.newSingleThreadExecutor();
+        try (var connection = jdbc.getDataSource().getConnection(); var stmt = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            stmt.setQueryTimeout(5);
+            int pid = connection.unwrap(org.postgresql.PGConnection.class).getBackendPID();
+            jdbc.update("UPDATE triage_jobs SET locked_until=now()+interval '1 second'");
+            stmt.execute("SELECT id FROM triage_jobs FOR UPDATE");
+            try {
+                var result = executor.submit(() -> assertThatThrownBy(() -> {
+                    switch (action) {
+                        case "renew" -> jobs.heartbeat(job);
+                        case "complete" -> jobs.complete(job, () -> {});
+                        case "run" -> jobs.startRun(job);
+                        default -> jobs.fail(job, new RetryableException());
+                    }
+                }).isInstanceOf(LostLeaseException.class));
+                await(() -> waitingFor(pid) == 1);
+                await(() -> jdbc.queryForObject("SELECT locked_until <= clock_timestamp() FROM triage_jobs",
+                        Boolean.class));
+                connection.commit();
+                result.get(5, SECONDS);
+            } finally {
+                connection.rollback();
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
+        }
+        assertThat(count("triage_jobs", "PROCESSING")).isOne();
+    }
+
+    @Test
+    void blockedRecoveryExcludesOtherReaperAndReclaimAndFencesWaitingWriters() throws Exception {
+        seed(1);
+        var old = claim();
+        jobs.startRun(old);
+        expire();
+        var executor = Executors.newFixedThreadPool(3);
+        try (var connection = jdbc.getDataSource().getConnection(); var stmt = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            stmt.setQueryTimeout(5);
+            int pid = connection.unwrap(org.postgresql.PGConnection.class).getBackendPID();
+            stmt.execute("SELECT id FROM triage_runs FOR UPDATE");
+            try {
+                var reaper = executor.submit(jobs::recover);
+                await(() -> waitingFor(pid) == 1);
+                assertThat(jobs.recover()).isZero();
+                assertThat(jobs.claim("too-soon")).isEmpty();
+                int reaperPid = jdbc.queryForObject("SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",
+                        Integer.class, pid);
+                var pulse = executor.submit(() -> assertThatThrownBy(() -> jobs.heartbeat(old))
+                        .isInstanceOf(LostLeaseException.class));
+                var completion = executor.submit(() -> assertThatThrownBy(() -> jobs.complete(old, () -> {}))
+                        .isInstanceOf(LostLeaseException.class));
+                await(() -> jdbc.queryForObject("""
+                        SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                            AND cardinality(pg_blocking_pids(pid))>0
+                        """, Integer.class) >= 3 && waitingFor(reaperPid) > 0);
+                connection.commit();
+                assertThat(reaper.get(5, SECONDS)).isOne();
+                pulse.get(5, SECONDS);
+                completion.get(5, SECONDS);
+            } finally {
+                connection.rollback();
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
+        }
+        var current = claim();
+        jobs.startRun(current);
+        assertThat(jobs.recover()).isZero();
+        assertThat(count("triage_runs", "RUNNING")).isOne();
+        assertThat(jdbc.queryForObject("SELECT termination_reason FROM triage_runs WHERE lease_version=1",
+                String.class)).isEqualTo("LEASE_LOST");
+    }
+
+    @Test
+    void metricsUseCachedLowCardinalitySnapshots() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var metrics = new QueueMetrics(jdbc, registry);
+            var age = registry.get("triage.queue.oldest.pending.seconds").gauge();
+            assertThat(age.value()).isNaN();
+            metrics.refresh();
+            assertThat(age.value()).isZero();
+            seed(3);
+            claim();
+            jdbc.update("UPDATE triage_jobs SET created_at=now()-interval '5 minutes'");
+            metrics.refresh();
+            assertThat(age.value()).isBetween(300d, 310d);
+            assertThat(registry.get("triage.queue.depth").tag("status", "PENDING").gauge().value()).isEqualTo(2);
+            assertThat(registry.get("triage.queue.depth").gauges()).hasSize(6);
+            try (var blocker = jdbc.getDataSource().getConnection(); var stmt = blocker.createStatement()) {
+                blocker.setAutoCommit(false);
+                stmt.setQueryTimeout(5);
+                try {
+                    stmt.execute("LOCK TABLE triage_jobs IN ACCESS EXCLUSIVE MODE");
+                    metrics.refresh();
+                    assertThat(age.value()).isNaN();
+                } finally {
+                    blocker.rollback();
+                }
+            }
+            metrics.refresh();
+            assertThat(age.value()).isPositive();
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void workerBootOnlyAndFakeProvenance() throws Exception {
+        seed(1);
+        try (var other = PostgresFixture.application(POSTGRES, url, RuntimeRole.EXECUTOR, PASSWORD, null)
+                .run("--triage.worker.enabled=true")) {
+            assertInactive(other);
+            status("PENDING");
+        }
+        try (var worker = PostgresFixture.application(POSTGRES, url, RuntimeRole.WORKER, PASSWORD, null)
+                .run("--triage.worker.enabled=true", "--triage.worker.fake-millis=100")) {
+            assertThat(worker.getBean(TriageProcessor.class)).isInstanceOf(FakeProcessor.class);
+            await(() -> count("triage_jobs", "SUCCEEDED") == 1);
+            assertThat(jdbc.queryForObject("""
+                    SELECT prompt_version='M3-FAKE' AND model_name IS NULL AND tokens_in=0 AND tokens_out=0
+                        AND estimated_cost_usd=0 AND spring_boot_version='4.2.0'
+                        AND spring_ai_version='2.1.0' FROM triage_runs
+                    """, Boolean.class)).isTrue();
+        }
+    }
+
+    @Test
+    void saturationRejectsBeforeClaimAndShutdownDrainsWithHeartbeats() throws Exception {
+        seed(5);
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        var worker = worker(job -> {
+            entered.countDown();
+            if (!release.await(5, SECONDS)) {
+                throw new RetryableException();
+            }
+        });
+        var closer = Executors.newSingleThreadExecutor();
+        try {
+            worker.dispatch();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            worker.dispatch();
+            assertThat(count("triage_jobs", "PENDING")).isEqualTo(3);
+            var stopped = closer.submit(worker::close);
+            await(() -> worker.stopping());
+            worker.dispatch();
+            var before = jdbc.queryForObject("SELECT min(last_heartbeat_at) FROM triage_jobs", java.sql.Timestamp.class);
+            await(() -> jdbc.queryForObject("SELECT min(last_heartbeat_at)>? FROM triage_jobs", Boolean.class, before));
+            release.countDown();
+            stopped.get(5, SECONDS);
+            assertThat(count("triage_jobs", "SUCCEEDED")).isEqualTo(2);
+            assertThat(count("triage_jobs", "PENDING")).isEqualTo(3);
+        } finally {
+            release.countDown();
+            worker.close();
+            closer.shutdownNow();
+            assertThat(closer.awaitTermination(5, SECONDS)).isTrue();
+        }
+    }
+
+    private QueueWorker worker(TriageProcessor processor) {
+        return new QueueWorker(jobs, processor, new QueueMetrics(jdbc, new SimpleMeterRegistry()), SETTINGS, 50);
+    }
+
+    @Test
+    void stopBetweenClaimAndCommitRollsBackReservation() {
+        seed(1);
+        var checks = new AtomicInteger();
+        assertThatThrownBy(() -> jobs.claim("stopping", () -> checks.incrementAndGet() > 1))
+                .isInstanceOf(java.util.concurrent.CancellationException.class);
+        status("PENDING");
+        assertThat(claim().leaseVersion()).isOne();
+    }
+
+    @Test
+    void shutdownTimeoutLeavesUnfinishedClaimToRecovery() throws Exception {
+        seed(1);
+        var entered = new CountDownLatch(1);
+        var exited = new CountDownLatch(1);
+        try (var worker = worker(job -> {
+            entered.countDown();
+            try {
+                new CountDownLatch(1).await(10, SECONDS);
+            } finally {
+                exited.countDown();
+            }
+        })) {
+            worker.dispatch();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+        }
+        assertThat(exited.await(5, SECONDS)).isTrue();
+        assertThat(count("triage_jobs", "PROCESSING")).isOne();
+        expire();
+        assertThat(jobs.recover()).isOne();
+    }
+
+    @Test
+    void heartbeatLossCancelsProcessorAndSchedulerSurvivesUnknownFailure() throws Exception {
+        seed(1);
+        var entered = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        try (var worker = worker(job -> {
+            switch (calls.incrementAndGet()) {
+                case 1 -> {
+                    entered.countDown();
+                    await(job.cancellation()::cancelled);
+                    cancelled.countDown();
+                }
+                case 2 -> throw new IllegalArgumentException("fixture");
+                default -> job.check();
+            }
+        })) {
+            worker.start();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            jdbc.update("UPDATE triage_jobs SET status='SKIPPED',locked_until=NULL,locked_by=NULL,last_heartbeat_at=NULL");
+            assertThat(cancelled.await(5, SECONDS)).isTrue();
+            seed(1);
+            await(() -> count("triage_jobs", "RETRY_WAIT") == 1);
+            due();
+            await(() -> count("triage_jobs", "SUCCEEDED") == 1);
+            assertThat(count("triage_jobs", "SKIPPED")).isOne();
+        }
+    }
+}

@@ -262,6 +262,7 @@ class RuntimeRoleIsolationTests {
                 new MockPropertySource(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME));
         application.setEnvironment(environment);
         application.setDefaultProperties(Map.of(
+                "triage.worker.enabled", "false",
                 "spring.config.location", "classpath:/application.properties",
                 "spring.autoconfigure.exclude", "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
                 "spring.datasource.url", "jdbc:postgresql://localhost:5432/triage",

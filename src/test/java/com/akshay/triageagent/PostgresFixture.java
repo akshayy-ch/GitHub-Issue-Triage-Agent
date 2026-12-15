@@ -29,6 +29,7 @@ public final class PostgresFixture {
         var application = new SpringApplication(TriageAgentApplication.class);
         var environment = new StandardEnvironment();
         var variables = new java.util.HashMap<String, Object>();
+        variables.put("TRIAGE_WORKER_ENABLED", "false");
         if (webhookSecret != null) {
             variables.put("GITHUB_WEBHOOK_SECRET", webhookSecret);
         }

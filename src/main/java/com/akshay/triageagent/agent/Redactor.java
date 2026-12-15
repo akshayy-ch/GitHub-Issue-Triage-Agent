@@ -5,7 +5,7 @@ import java.util.regex.Pattern;
 
 public final class Redactor {
     private static final Pattern SECRET = Pattern.compile(
-            "(?i)(?:gh[pousr]_|github_pat_|AIza|sk-|Bearer\\s+)[A-Za-z0-9_./+=~-]+");
+            "(?i)(?:gh[pousr]_|github_pat_|AIza|AQ\\.|sk-|Bearer\\s++)[A-Za-z0-9_./+=~-]++");
     private final List<String> configured;
 
     public Redactor(String... secrets) {

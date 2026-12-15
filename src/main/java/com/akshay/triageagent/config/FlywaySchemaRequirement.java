@@ -15,7 +15,10 @@ final class FlywaySchemaRequirement implements SchemaRequirement {
             new Migration("4", "V4__tool_invocations.sql"),
             new Migration("5", "V5__proposed_actions.sql"),
             new Migration("6", "V6__action_executions.sql"),
-            new Migration("7", "V7__model_invocations.sql"));
+            new Migration("7", "V7__model_invocations.sql"),
+            new Migration("8", "V8__accounting_integrity.sql"));
+
+    private static final int REQUIRED_TABLES = 7;
 
     // Check Flyway 12.11's PostgreSQL column types before reading even an empty history.
     private static final String HISTORY_SHAPE = """
@@ -64,7 +67,7 @@ final class FlywaySchemaRequirement implements SchemaRequirement {
                 return history;
             }
             try (var tables = statement.executeQuery(TABLES)) {
-                return tables.next() && tables.getInt(1) == REQUIRED.size() ? State.READY : State.FAILED;
+                return tables.next() && tables.getInt(1) == REQUIRED_TABLES ? State.READY : State.FAILED;
             }
         } finally {
             connection.rollback();

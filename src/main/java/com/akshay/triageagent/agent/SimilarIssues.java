@@ -57,6 +57,7 @@ final class SimilarIssues implements ToolCallback {
         String result = "{\"error\":\"search unavailable\"}";
         String error = null;
         var hits = new ArrayList<Hit>();
+        var urls = new ArrayList<String>();
         try {
             run.check();
             var found = findSimilarIssues(keywords, closed);
@@ -71,6 +72,8 @@ final class SimilarIssues implements ToolCallback {
                     hits.removeLast();
                     break;
                 }
+                // GithubReader constructs canonical URLs only after repository validation.
+                urls.add(item.url());
                 if (hits.size() == 5) break;
             }
             result = Json.encode(Map.of("hits", hits));
@@ -86,7 +89,10 @@ final class SimilarIssues implements ToolCallback {
                 Json.encode(Map.of("keywords", keywords, "includeClosed", closed)), result,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), error == null, error));
         run.check();
-        if (error == null) hits.forEach(hit -> run.evidence.add(hit.number()));
+        if (error == null) {
+            hits.forEach(hit -> run.evidence.add(hit.number()));
+            run.issueUrls.addAll(urls);
+        }
         return result;
     }
 

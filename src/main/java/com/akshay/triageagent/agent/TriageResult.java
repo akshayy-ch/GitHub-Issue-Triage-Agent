@@ -10,10 +10,10 @@ public record TriageResult(List<String> labels, Integer duplicateOfIssue, String
                            String draftComment, Confidence confidence, boolean needsHumanTriage, List<Evidence> evidence) {
     public enum Confidence { LOW, MEDIUM, HIGH }
     public record Evidence(String type, String ref, Integer lineStart, Integer lineEnd) {}
-    private static final Pattern ISSUE = Pattern.compile("#([0-9]+)|/issues/([0-9]+)");
+    private static final Pattern ISSUE = Pattern.compile("(?i)(#|/issues/)([0-9]+)");
     private static final Pattern CODE = Pattern.compile("(?i)/blob/|(?:^|\\s)[\\w./-]+\\.[a-z0-9]{1,10}(?::\\d+|#L\\d+)");
 
-    static TriageResult parse(String text, Set<String> allowed, Set<Integer> hits, Redactor redact) {
+    static TriageResult parse(String text, Set<String> allowed, Set<Integer> hits, Set<String> urls, Redactor redact) {
         var root = Json.parse(text, 32768);
         Json.exact(root, "labels", "duplicateOfIssue", "summary", "rationale", "draftComment",
                 "confidence", "needsHumanTriage", "evidence");
@@ -49,9 +49,9 @@ public record TriageResult(List<String> labels, Integer duplicateOfIssue, String
             throw new ModelOutputException();
         }
         return new TriageResult(List.copyOf(chosen), number,
-                prose(Json.string(root.get("summary"), 1500), hits, redact),
-                prose(Json.string(root.get("rationale"), 1500), hits, redact),
-                prose(Json.string(root.get("draftComment"), 4000), hits, redact),
+                prose(Json.string(root.get("summary"), 1500), hits, urls, redact),
+                prose(Json.string(root.get("rationale"), 1500), hits, urls, redact),
+                prose(Json.string(root.get("draftComment"), 4000), hits, urls, redact),
                 confidence, root.get("needsHumanTriage").asBoolean(), List.copyOf(refs));
     }
 
@@ -59,11 +59,24 @@ public record TriageResult(List<String> labels, Integer duplicateOfIssue, String
         return hits.stream().anyMatch(n -> n > 0 && n.toString().equals(ref));
     }
 
-    private static String prose(String value, Set<Integer> hits, Redactor redact) {
+    private static boolean referenceChar(char c) {
+        return Character.isLetterOrDigit(c) || "./:_@%-+".indexOf(c) >= 0;
+    }
+
+    private static String prose(String value, Set<Integer> hits, Set<String> urls, Redactor redact) {
         if (value.isBlank() || CODE.matcher(value).find()) throw new ModelOutputException();
         var matcher = ISSUE.matcher(value);
         while (matcher.find()) {
-            if (!known(matcher.group(1) == null ? matcher.group(2) : matcher.group(1), hits)) throw new ModelOutputException();
+            String number = matcher.group(2);
+            if (!known(number, hits)) throw new ModelOutputException();
+            int start = matcher.start();
+            while (start > 0 && referenceChar(value.charAt(start - 1))) start--;
+            String prefix = value.substring(start, matcher.start());
+            if (prefix.isEmpty()) continue;
+            String url = prefix.contains("://") ? prefix : "https://github.com/" + prefix;
+            if (urls.stream().noneMatch(u -> u.equalsIgnoreCase(url + "/issues/" + number))) {
+                throw new ModelOutputException();
+            }
         }
         return redact.clean(value);
     }

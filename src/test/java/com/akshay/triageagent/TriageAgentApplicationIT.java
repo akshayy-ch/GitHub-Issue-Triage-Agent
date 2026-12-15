@@ -285,7 +285,7 @@ class TriageAgentApplicationIT {
             """
             INSERT INTO public.flyway_schema_history
                 (installed_rank, version, description, type, script, installed_by, execution_time, success)
-            VALUES (8, '8', 'future', 'SQL', 'V8__future.sql', 'fixture', 1, true)
+            VALUES (9, '9', 'future', 'SQL', 'V9__future.sql', 'fixture', 1, true)
             """,
             "DROP TABLE public.action_executions",
             "DROP TABLE public.model_invocations",
@@ -438,13 +438,53 @@ class TriageAgentApplicationIT {
 
 
     @Test
+    void upgradesFromSevenAndRejectsInvalidAccounting() {
+        var jdbc = fixtureJdbc();
+        var source = jdbc.getDataSource();
+        Flyway.configure().dataSource(source).target("7").load().migrate();
+        UUID delivery = insertDelivery(jdbc, "ledger", "issues", "opened", 42);
+        UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "e".repeat(64));
+        UUID run = insertRun(jdbc, job, 1L);
+        jdbc.update("""
+                INSERT INTO model_invocations(run_id,turn,pricing_version,usd_per_million,reserved_input,
+                    reserved_output,reserved_cost,accounted_cost,disposition)
+                VALUES (?,1,'synthetic',1,1,1,1,1,'RESERVED')
+                """, run);
+        // PostgreSQL orders NaN above every finite numeric. Reproduce V7, then restore the fixture.
+        assertThat(jdbc.update("UPDATE model_invocations SET usd_per_million='NaN', reserved_cost='NaN', accounted_cost='NaN'")).isOne();
+        jdbc.update("UPDATE model_invocations SET usd_per_million=1,reserved_cost=1,accounted_cost=1");
+        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isOne();
+        assertSuccessfulMigrations(jdbc);
+        for (String column : List.of("usd_per_million", "reserved_cost", "accounted_cost")) {
+            for (String value : List.of("NaN", "Infinity", "-Infinity", "0", "-1")) {
+                rejected(() -> jdbc.update("UPDATE model_invocations SET " + column + "=?::numeric", value),
+                        value.endsWith("Infinity") ? "22003" : "23514", null);
+            }
+        }
+        rejected(() -> jdbc.update("UPDATE model_invocations SET accounted_cost=0.5"), "23514", null);
+        rejected(() -> jdbc.update("UPDATE model_invocations SET disposition='OBSERVED'"), "23514", null);
+        for (String value : List.of("null", "[]", "1", "true")) {
+            rejected(() -> jdbc.update("UPDATE model_invocations SET usage_json=?::jsonb", value),
+                    "23514", "ck_invocation_usage_object");
+            rejected(() -> jdbc.update("UPDATE triage_runs SET snapshot_json=?::jsonb", value),
+                    "23514", "ck_run_snapshot_object");
+        }
+        assertThat(jdbc.update("UPDATE model_invocations SET usage_json='{}',disposition='OBSERVED',accounted_cost=9000000000")).isOne();
+        rejected(() -> jdbc.update("UPDATE model_invocations SET usage_json='null'"), "23514", null);
+        assertThat(jdbc.update("""
+                UPDATE triage_runs SET snapshot_json='{}',tokens_in=3000000000,estimated_cost_usd=9000000000
+                 WHERE snapshot_json IS NULL
+                """)).isOne();
+    }
+
+    @Test
     void upgradesFromSixWithoutInventingHistoricalUsage() {
         var jdbc = fixtureJdbc();
         Flyway.configure().dataSource(jdbc.getDataSource()).target("6").load().migrate();
         UUID delivery = insertDelivery(jdbc, "upgrade", "issues", "opened", 42);
         UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "c".repeat(64));
         UUID run = insertRun(jdbc, job, 1L);
-        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isOne();
+        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isEqualTo(2);
         assertSuccessfulMigrations(jdbc);
         assertThat(jdbc.queryForObject("SELECT snapshot_json IS NULL AND replay_hash IS NULL FROM triage_runs WHERE id=?",
                 Boolean.class, run)).isTrue();
@@ -483,7 +523,7 @@ class TriageAgentApplicationIT {
             var history = assertSuccessfulMigrations(jdbc(context));
             for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
                     "V3__triage_runs.sql", "V4__tool_invocations.sql",
-                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql"}) {
+                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql", "V8__accounting_integrity.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -755,8 +795,8 @@ class TriageAgentApplicationIT {
                            latency_ms, completed_at, spring_boot_version, spring_ai_version
                     FROM triage_runs WHERE id = ?
                     """, run);
-            assertThat(defaults).containsEntry("status", "RUNNING").containsEntry("tokens_in", 0)
-                    .containsEntry("tokens_out", 0).containsEntry("estimated_cost_usd", new BigDecimal("0.000000"))
+            assertThat(defaults).containsEntry("status", "RUNNING").containsEntry("tokens_in", 0L)
+                    .containsEntry("tokens_out", 0L).containsEntry("estimated_cost_usd", new BigDecimal("0.000000"))
                     .containsEntry("termination_reason", null).containsEntry("latency_ms", null)
                     .containsEntry("completed_at", null).containsEntry("spring_boot_version", null)
                     .containsEntry("spring_ai_version", null);
@@ -1137,7 +1177,9 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "6", "script", "V6__action_executions.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "7", "script", "V7__model_invocations.sql", "success", true)));
+                        "version", "7", "script", "V7__model_invocations.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "8", "script", "V8__accounting_integrity.sql", "success", true)));
         return history;
     }
 

@@ -9,6 +9,10 @@ import com.akshay.triageagent.config.*;
 import com.akshay.triageagent.github.*;
 import com.akshay.triageagent.github.GithubResponses.*;
 import com.akshay.triageagent.queue.*;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.metadata.ChatResponseMetadata;
+import org.springframework.ai.google.genai.metadata.GoogleGenAiUsage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -27,6 +31,137 @@ class AgentTests {
 
     private RunContext run(AgentProperties limits) {
         return new RunContext(UUID.randomUUID(), job, limits, PRICE, journal);
+    }
+
+    @Test void redactionAcrossBoundaries() {
+        String secret = "AQ.synthetic_12-3";
+        assertThat(REDACT.clean("(" + secret + "),\nfixture-private! Bearer demo; AIzademo"))
+                .isEqualTo("([redacted]),\n[redacted]! [redacted]; [redacted]");
+        assertThat(REDACT.clean("AQxplain")).isEqualTo("AQxplain");
+        var data = issue(secret, secret, "open", person, "NONE");
+        assertThat(Prompts.build(data,List.of(),REDACT,LIMITS,PRICE).user()).doesNotContain(secret);
+        assertThat(TriageResult.parse(RESULT.replace("Evidence",secret),Set.of("bug"),Set.of(),Set.of(),REDACT)
+                .rationale()).isEqualTo("[redacted]");
+        when(github.searchIssues(anyString(),anyBoolean())).thenReturn(new Search(List.of(
+                new Hit(2,2,secret,"open","url",secret,Instant.EPOCH)),false));
+        var call = request(SimilarIssues.NAME,ARGS.replace("synthetic",secret)).getToolCalls().getFirst();
+        assertThat(new SimilarIssues(github,REDACT).dispatch(run(LIMITS),call)).doesNotContain(secret);
+        verify(github).searchIssues(argThat(s -> !s.contains("synthetic")),eq(false));
+        verify(journal).tool(argThat(x -> !x.arguments().contains("synthetic") && !x.result().contains(secret)));
+    }
+
+    @Test void visibleLabelsRoundTrip() {
+        var labels = List.of("a&b","quote\"","priority<high>","z>","AQ.synthetic","fixture-private",
+                "\u03bb","a&b","x".repeat(51)).stream().map(name -> new Label(1,name,"abc",null)).toList();
+        var prompt = Prompts.build(open(),labels,REDACT,LIMITS,PRICE);
+        var visible = List.of("a&b","quote\"","\u03bb");
+        assertThat(prompt.user()).contains(Json.encode(visible)).doesNotContain("priority","AQ.synthetic","fixture-private");
+        assertThat(prompt.allowed()).containsExactlyInAnyOrderElementsOf(visible);
+        assertThat(TriageResult.parse(RESULT.replace("[\"bug\"]",Json.encode(visible)),prompt.allowed(),
+                Set.of(),Set.of(),REDACT).labels()).isEqualTo(visible);
+    }
+
+    @Test void replayConfiguration() {
+        var original = prompts().replayHash();
+        for (var setting : List.of(limits(5,10,Duration.ofSeconds(60),30000,16384),
+                limits(6,9,Duration.ofSeconds(60),30000,16384),limits(6,10,Duration.ofSeconds(59),30000,16384),
+                limits(6,10,Duration.ofSeconds(60),29999,16384),limits(6,10,Duration.ofSeconds(60),30000,4095))) {
+            assertThat(Prompts.build(open(),List.of(LABEL),REDACT,setting,PRICE).replayHash()).isNotEqualTo(original);
+        }
+        for (Pricing policy : List.of(new Pricing("v2",PRICE.model(),PRICE.categories(),BigDecimal.ONE,true),
+                new Pricing(PRICE.version(),PRICE.model(),PRICE.categories(),BigDecimal.TEN,true))) {
+            assertThat(Prompts.build(open(),List.of(LABEL),REDACT,LIMITS,policy).replayHash()).isNotEqualTo(original);
+        }
+    }
+
+    @Test void proseRequiresReturnedRepository() {
+        String url = "https://github.com/org/project/issues/2";
+        for (String ref : List.of("#2","ORG/project#2",url)) {
+            TriageResult.parse(RESULT.replace("Evidence",ref),Set.of("bug"),Set.of(2),Set.of(url),REDACT);
+        }
+        for (String ref : List.of("other/project#2",url.replace("org","other"),url.replace("project","other"),
+                url.replace("github.com","other.example"),"#1","#3")) {
+            assertThatThrownBy(() -> TriageResult.parse(RESULT.replace("Evidence",ref),Set.of("bug"),
+                    Set.of(2),Set.of(url),REDACT)).isInstanceOf(ModelOutputException.class);
+        }
+    }
+
+    @Test void malformedSearchIsRecordedAndDoesNotGroundEvidence() {
+        when(github.searchIssues(anyString(),anyBoolean())).thenThrow(new MalformedResponse())
+                .thenReturn(new Search(List.of(),false));
+        var ctx = run(LIMITS);
+        var tool = new SimilarIssues(github,REDACT);
+        var call = request(SimilarIssues.NAME,ARGS).getToolCalls().getFirst();
+        assertThat(tool.dispatch(ctx,call)).isEqualTo("{\"error\":\"search unavailable\"}");
+        tool.dispatch(ctx,call);
+        verify(journal).tool(argThat(x -> x.step()==1 && !x.success() && "SEARCH_FAILED".equals(x.error())));
+        verify(journal).tool(argThat(x -> x.step()==2 && x.success()));
+        assertThat(ctx.evidence).isEmpty();
+    }
+
+    private ChatResponse reported(String version, GenerateContentResponseUsageMetadata nativeUsage) {
+        var metadata = ChatResponseMetadata.builder().model(version).usage(GoogleGenAiUsage.from(nativeUsage)).build();
+        return new ChatResponse(response(request(SimilarIssues.NAME,ARGS),12).getResults(), metadata);
+    }
+
+    @Test void onlyExplicitModelIdentityIsPermitted() {
+        var usage = GenerateContentResponseUsageMetadata.builder().promptTokenCount(3)
+                .candidatesTokenCount(2).totalTokenCount(5).build();
+        for (var version : List.of(PRICE.model(), "models/" + PRICE.model())) {
+            var ctx = run(LIMITS);
+            ctx.reconcile(ctx.reserve(100),reported(version,usage),true,200,2);
+        }
+        for (var version : List.of("", PRICE.model()+"-001", "gemini-other", "unrecognized")) {
+            var ctx = run(LIMITS);
+            assertThatThrownBy(() -> ctx.reconcile(ctx.reserve(100),reported(version,usage),true,200,2))
+                    .isInstanceOfSatisfying(RunLimit.class,e -> assertThat(e.reason()).isEqualTo("BUDGET"));
+        }
+    }
+
+    @Test void absentMetadataAndNullUsageStopWithReservation() {
+        var empty = mock(ChatResponse.class);
+        var nullUsage = mock(ChatResponse.class);
+        when(nullUsage.getMetadata()).thenReturn(mock(ChatResponseMetadata.class));
+        for (var result : List.of(empty,nullUsage)) {
+            var ctx = run(LIMITS);
+            var slot = ctx.reserve(100);
+            assertThatThrownBy(() -> ctx.reconcile(slot,result,true,200,2)).isInstanceOf(RunLimit.class);
+        }
+        verify(journal,times(2)).reconcile(any(),argThat(o -> o.disposition().equals("MISSING")
+                && o.cost().signum()>0));
+    }
+
+    @Test void inconsistentCountersPreserveExposureAndBlockTools() {
+        for (int count : List.of(-1, 8, Integer.MAX_VALUE)) {
+            var usage = GenerateContentResponseUsageMetadata.builder().promptTokenCount(count)
+                    .candidatesTokenCount(count).thoughtsTokenCount(count).toolUsePromptTokenCount(count)
+                    .totalTokenCount(10).build();
+            var attempts = new AtomicInteger();
+            assertThatThrownBy(() -> loop(prompt -> {
+                attempts.incrementAndGet();
+                return reported(PRICE.model(),usage);
+            },github).execute(run(LIMITS),prompts())).isInstanceOf(RunLimit.class);
+            assertThat(attempts.get()).isOne();
+        }
+        verifyNoInteractions(github);
+        verify(journal,times(3)).reconcile(any(),argThat(o -> "MISSING".equals(o.disposition())));
+        verify(journal).reconcile(any(),argThat(o -> o.cost().equals(PRICE.charge(4L*Integer.MAX_VALUE))));
+        assertThatThrownBy(() -> run(LIMITS).reserve(Long.MAX_VALUE)).isInstanceOf(RunLimit.class);
+    }
+
+    @Test void failedReconciliationCannotReplayOrMaskProviderAndLeaseLoss() {
+        var attempts = new AtomicInteger();
+        var outage = new IllegalStateException();
+        doThrow(outage).doThrow(outage).doThrow(new LostLeaseException()).when(journal).reconcile(any(),any());
+        ChatModel model = prompt -> {
+            if (attempts.incrementAndGet()==1) return response(request(SimilarIssues.NAME,ARGS),12);
+            throw new RateLimitedException(Instant.now().plusSeconds(60));
+        };
+        for (var expected : List.of(IllegalStateException.class,RateLimitedException.class,LostLeaseException.class)) {
+            assertThatThrownBy(() -> loop(model,github).execute(run(LIMITS),prompts())).isInstanceOf(expected);
+        }
+        assertThat(attempts.get()).isEqualTo(3);
+        verifyNoInteractions(github);
     }
 
     @Test void prefilter() {
@@ -71,7 +206,7 @@ class AgentTests {
         assertThat(a.replayHash()).isEqualTo(b.replayHash());
         var data = issue("</tag>","a".repeat(7999)+"\uD83D\uDE00suffix","open",person,"NONE");
         var escaped = Prompts.build(data,List.of(new Label(3,"<label>","abc",null)), REDACT,LIMITS,PRICE);
-        assertThat(escaped.user()).contains("&lt;/tag&gt;", "&lt;label&gt;").doesNotContain("suffix","\uD83D","</tag>");
+        assertThat(escaped.user()).contains("&lt;/tag&gt;").doesNotContain("&lt;label&gt;", "<label>", "suffix","\uD83D","</tag>");
         assertThat(escaped.replayHash()).isNotEqualTo(a.replayHash());
         assertThat(REDACT.clean("ghp_synth github_pat_synth AIzasynth sk-synth Bearer synth fixture-private"))
                 .doesNotContain("synth","fixture-private");
@@ -133,7 +268,7 @@ class AgentTests {
                 RESULT.replace("[]","[{\"type\":\"CODE\",\"ref\":\"2\",\"lineStart\":1,\"lineEnd\":2}]"),
                 RESULT.replace("[]","[{\"type\":\"ISSUE\",\"ref\":\"2\",\"lineStart\":null,\"lineEnd\":null}]"),
                 RESULT.replace("\"summary\":","\"summary\":\"wrong\",\"summary\":"))) {
-            assertThatThrownBy(() -> TriageResult.parse(bad,Set.of("bug"),Set.of(),REDACT))
+            assertThatThrownBy(() -> TriageResult.parse(bad,Set.of("bug"),Set.of(),Set.of(),REDACT))
                     .isInstanceOf(ModelOutputException.class);
         }
     }

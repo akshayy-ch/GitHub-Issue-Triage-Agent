@@ -28,7 +28,7 @@ final class DatabaseCatalogAssertions {
                     count(*) FILTER (WHERE attname IN ('proposed_labels', 'final_labels')
                         AND atttypid = 'text[]'::regtype) AS labels,
                     count(*) FILTER (WHERE attname = 'estimated_cost_usd'
-                        AND format_type(atttypid, atttypmod) = 'numeric(10,6)') AS costs
+                        AND format_type(atttypid, atttypmod) = 'numeric(18,6)') AS costs
                 FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid
                 WHERE t.relnamespace = 'public'::regnamespace AND t.relkind = 'r'
                     AND t.relname <> 'flyway_schema_history' AND a.attnum > 0 AND NOT a.attisdropped

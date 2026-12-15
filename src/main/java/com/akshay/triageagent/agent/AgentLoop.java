@@ -6,6 +6,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 
 import com.akshay.triageagent.github.GithubReader;
+import com.akshay.triageagent.queue.LostLeaseException;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.*;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -56,16 +58,29 @@ public final class AgentLoop {
             long start = System.nanoTime();
             try {
                 response = model.apply(request, invocation);
-            } finally {
-                run.reconcile(reservation, response, invocation.sent.get(), invocation.status,
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+            } catch (LostLeaseException lost) {
+                throw lost;
+            } catch (RuntimeException provider) {
+                try {
+                    run.reconcile(reservation, null, invocation.sent.get(), invocation.status,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                } catch (LostLeaseException lost) {
+                    throw lost;
+                } catch (RuntimeException accounting) {
+                    run.job.check();
+                    LoggerFactory.getLogger(AgentLoop.class).warn(
+                            "Provider failure with incomplete reconciliation run={} turn={}", run.runId, reservation.turn());
+                }
+                throw provider;
             }
+            run.reconcile(reservation, response, invocation.sent.get(), invocation.status,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
             if (response == null || response.getResults().size() != 1) throw new ModelOutputException();
             var generation = response.getResult();
             if (!"STOP".equals(generation.getMetadata().getFinishReason())) throw new ModelOutputException();
             var assistant = generation.getOutput();
             if (!assistant.hasToolCalls()) {
-                var result = TriageResult.parse(assistant.getText(), prompts.allowed(), run.evidence, redactor);
+                var result = TriageResult.parse(assistant.getText(), prompts.allowed(), run.evidence, run.issueUrls, redactor);
                 run.check();
                 return result;
             }

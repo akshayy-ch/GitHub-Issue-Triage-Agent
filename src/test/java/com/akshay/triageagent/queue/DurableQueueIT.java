@@ -293,6 +293,24 @@ class DurableQueueIT {
     }
 
     @Test
+    void unguidedThrottleBackoffIsDurableAndResetsAfterGuidance() {
+        seed(1);
+        int version = 0;
+        for (int minutes : new int[]{1, 2, 4, 8, 16, 16, 0, 1}) {
+            var job = claim();
+            assertThat(job.leaseVersion()).isEqualTo(++version);
+            assertThat(job.attempt()).isOne();
+            jobs.fail(job, minutes == 0 ? new RateLimitedException(Instant.EPOCH)
+                    : RateLimitedException.withoutGuidance(Instant.now()));
+            assertThat(jdbc.queryForObject("""
+                    SELECT attempt_count=0 AND error_class='RATE_LIMITED'
+                      AND extract(epoch FROM next_run_at-updated_at)=? FROM triage_jobs
+                    """, Boolean.class, Math.max(10, minutes * 60))).isTrue();
+            due();
+        }
+    }
+
+    @Test
     void throttleLimitAndExhaustedReadyRows() {
         seed(1);
         for (int i = 1; i <= 12; i++) {

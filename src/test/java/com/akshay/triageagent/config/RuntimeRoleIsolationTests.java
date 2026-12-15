@@ -66,6 +66,9 @@ class RuntimeRoleIsolationTests {
             assertThat(context.getEnvironment().getProperty("spring.ai.model.chat")).isEqualTo("none");
             assertThat(context.getEnvironment().getProperty("management.endpoint.env.access")).isEqualTo("none");
             assertThat(context.getEnvironment().getProperty("management.endpoint.configprops.access")).isEqualTo("none");
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class))
+                    .hasSize(role.equals("executor") ? 0 : 1);
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
             assertThat(context.getBeansOfType(ClientRegistrationRepository.class)).isEmpty();
@@ -119,10 +122,13 @@ class RuntimeRoleIsolationTests {
         String location = "--spring.config.additional-location=" + config.toUri();
         try (var context = application(Map.of("GEMINI_API_KEY", MARKER)).run(location)) {
             assertThat(context.getEnvironment().getActiveProfiles()).containsExactly("worker");
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class))
+                    .hasSize(1);
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
         }
-        try (var context = application(Map.of("TRIAGE_RUNTIME_ROLE", "worker"))
+        try (var context = application(Map.of("TRIAGE_RUNTIME_ROLE", "worker", "GITHUB_READ_TOKEN", ""))
                 .run(location, "--triage.runtime.role=executor")) {
             assertThat(context.getEnvironment().getActiveProfiles()).containsExactly("executor");
         }
@@ -142,10 +148,16 @@ class RuntimeRoleIsolationTests {
     void enforcesEveryRoleCredentialOwner(String role, String credential, String owner) {
         var environment = role.equals("api") ? apiEnvironment() : environment().withProperty(ROLE, role);
         environment.withProperty(CREDENTIALS + credential, MARKER);
-        if (role.equals(owner)) {
+        if (role.equals(owner) || (role.equals("api") && credential.equals("github-read-token"))) {
             if (credential.startsWith("github-oauth-")) {
                 environment.withProperty(CREDENTIALS + "github-oauth-client-id", MARKER);
                 environment.withProperty(CREDENTIALS + "github-oauth-client-secret", MARKER);
+            }
+            if (role.equals("worker")) {
+                environment.withProperty(CREDENTIALS + "github-read-token", MARKER);
+                environment.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_READ_TOKEN", MARKER)));
+            } else if (credential.equals("github-execution-token")) {
+                environment.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_EXECUTION_TOKEN", MARKER)));
             }
             process(environment);
             assertThat(environment.getActiveProfiles()).containsExactly(role);
@@ -232,9 +244,28 @@ class RuntimeRoleIsolationTests {
         }
     }
 
+    @Test
+    void onlyProvisionedExecutorGetsWriter() {
+        try (var context = application(Map.of("TRIAGE_RUNTIME_ROLE", "executor",
+                "GITHUB_EXECUTION_TOKEN", MARKER)).run()) {
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).hasSize(1);
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class)).isEmpty();
+        }
+    }
+
+    @Test
+    void rejectsMissingOrShadowedGitHubTokens() {
+        assertRejected(environment().withProperty(ROLE, "worker"), "GITHUB_READ_TOKEN");
+        assertRejected(apiEnvironment().withProperty(CREDENTIALS + "github-read-token", "other"), "GITHUB_READ_TOKEN");
+        assertRejected(environment().withProperty(ROLE, "executor")
+                .withProperty(CREDENTIALS + "github-execution-token", MARKER), "GITHUB_EXECUTION_TOKEN");
+    }
+
     private static MockEnvironment apiEnvironment() {
         var env = environment().withProperty(ROLE, "api").withProperty(CREDENTIALS + "github-webhook-secret", MARKER);
-        env.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER)));
+        env.withProperty(CREDENTIALS + "github-read-token", MARKER);
+        env.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER,
+                "GITHUB_READ_TOKEN", MARKER)));
         return env;
     }
 
@@ -249,6 +280,9 @@ class RuntimeRoleIsolationTests {
         var application = new SpringApplication(TriageAgentApplication.class);
         useTestProbe(application, budget -> SchemaRequirement.State.READY);
         var supplied = new HashMap<>(variables);
+        if (!"executor".equals(supplied.get("TRIAGE_RUNTIME_ROLE"))) {
+            supplied.putIfAbsent("GITHUB_READ_TOKEN", "fixture-read");
+        }
         if ("api".equals(supplied.get("TRIAGE_RUNTIME_ROLE"))) {
             supplied.putIfAbsent("GITHUB_WEBHOOK_SECRET", MARKER);
             // This isolated role fixture excludes datasource auto-configuration.

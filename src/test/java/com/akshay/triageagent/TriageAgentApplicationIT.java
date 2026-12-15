@@ -163,11 +163,20 @@ class TriageAgentApplicationIT {
             assertThat(tableIdentity(jdbc(context))).isEqualTo(identity);
             assertExternalClientsInactive(context);
             assertThat(context.getBean(CredentialProperties.class).githubExecutionToken()).isNullOrEmpty();
-            assertThat(Arrays.stream(context.getBeanDefinitionNames()).noneMatch(name -> {
-                        Class<?> type = context.getType(name, false);
-                        return type != null && (type.getPackageName().startsWith("com.akshay.triageagent.github")
-                                || type.getPackageName().startsWith("com.akshay.triageagent.execution"));
-                    })).isTrue();
+            var integrationTypes = Arrays.stream(context.getBeanDefinitionNames())
+                    .map(name -> context.getType(name, false))
+                    .filter(type -> type != null && (type.getPackageName().startsWith("com.akshay.triageagent.github")
+                            || type.getPackageName().startsWith("com.akshay.triageagent.execution")))
+                    .map(Class::getName).toList();
+            String configuration = "com.akshay.triageagent.github.GithubConfiguration";
+            if (role == RuntimeRole.WORKER) {
+                assertThat(integrationTypes).containsExactlyInAnyOrder(configuration,
+                        com.akshay.triageagent.github.GithubReader.class.getName());
+                assertThat(context.getBean(CredentialProperties.class).githubReadToken()).isEqualTo("fixture-read");
+            } else {
+                assertThat(integrationTypes).containsExactly(configuration);
+                assertThat(context.getBean(CredentialProperties.class).githubReadToken()).isNullOrEmpty();
+            }
         }
     }
 

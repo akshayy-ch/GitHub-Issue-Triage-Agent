@@ -28,7 +28,8 @@ enum RoleCredential {
     }
 
     void requireOwnership(CredentialProperties credentials, ConfigurableEnvironment environment, RuntimeRole role) {
-        if (role != owner && (StringUtils.hasText(value.apply(credentials))
+        boolean sharedRead = this == GITHUB_READ && role == RuntimeRole.API;
+        if (role != owner && !sharedRead && (StringUtils.hasText(value.apply(credentials))
                 || suppliedInProcessEnvironment(environment))) {
             throw new IllegalStateException("triage.credentials." + property + " is forbidden for the selected runtime role");
         }
@@ -41,7 +42,14 @@ enum RoleCredential {
         }
     }
 
-    private boolean suppliedInProcessEnvironment(ConfigurableEnvironment environment) {
+    void validateToken(CredentialProperties credentials, ConfigurableEnvironment environment) {
+        String raw = processValue(environment);
+        if (raw == null || !raw.matches("[A-Za-z0-9._~-]{1,512}") || !raw.equals(value.apply(credentials))) {
+            throw new IllegalStateException(environmentVariable + " must be supplied without a property override");
+        }
+    }
+
+    boolean suppliedInProcessEnvironment(ConfigurableEnvironment environment) {
         return StringUtils.hasText(processValue(environment));
     }
 

@@ -163,14 +163,30 @@ public final class JobQueue {
                     diagnostic, job.jobId(), job.leaseVersion());
             databaseWrites.run();
             job.check();
+            // The job row is locked and fenced. Only consecutive unguided refunds advance the delay.
+            int minutes = 0;
+            String detail = diagnostic;
+            if (refund && failure instanceof RateLimitedException limit && limit.unguided()) {
+                String previous = jdbc.queryForObject("SELECT last_error FROM triage_jobs WHERE id=?",
+                        String.class, job.jobId());
+                minutes = switch (previous) {
+                    case "RATE_LIMITED_1" -> 2;
+                    case "RATE_LIMITED_2" -> 4;
+                    case "RATE_LIMITED_4" -> 8;
+                    case "RATE_LIMITED_8", "RATE_LIMITED_16" -> 16;
+                    case null, default -> 1;
+                };
+                detail = "RATE_LIMITED_" + minutes;
+            }
             int rows = jdbc.update("""
                     UPDATE triage_jobs SET status=?, attempt_count=attempt_count-?,
                         locked_by=NULL, locked_until=NULL, last_heartbeat_at=NULL,
                         updated_at=statement_timestamp(), last_error=?, error_class=?,
-                        next_run_at=CASE WHEN ? THEN greatest(statement_timestamp()+interval '10 seconds',
+                        next_run_at=CASE WHEN ?>0 THEN statement_timestamp()+? * interval '1 minute'
+                            WHEN ? THEN greatest(statement_timestamp()+interval '10 seconds',
                             least(?::timestamptz,statement_timestamp()+interval '24 hours'))
                             WHEN ? THEN statement_timestamp()+? * interval '1 millisecond' ELSE next_run_at END
-                    """ + LIVE, status, refund ? 1 : 0, diagnostic, diagnostic, refund,
+                    """ + LIVE, status, refund ? 1 : 0, detail, diagnostic, minutes, minutes, refund,
                     retryAt == null ? null : Timestamp.from(retryAt), "RETRY_WAIT".equals(status),
                     delay, job.jobId(), job.leaseVersion());
             if (rows != 1) {

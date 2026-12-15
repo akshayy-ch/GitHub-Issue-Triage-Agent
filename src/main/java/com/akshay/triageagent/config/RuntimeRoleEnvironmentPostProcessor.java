@@ -37,11 +37,19 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
 
         rejectNamespace(environment, "spring.ai.google.genai");
         rejectNamespace(environment, "spring.security.oauth2.client");
-        requireOwnedCredentials(binder, environment, role);
+        var credentials = requireOwnedCredentials(binder, environment, role);
         requireExplicitDatabase(binder);
 
+        boolean writer = role == RuntimeRole.EXECUTOR && (org.springframework.util.StringUtils.hasLength(
+                credentials.githubExecutionToken()) || RoleCredential.GITHUB_EXECUTION.suppliedInProcessEnvironment(environment));
+        if (writer) {
+            RoleCredential.GITHUB_EXECUTION.validateToken(credentials, environment);
+        } else if (role != RuntimeRole.EXECUTOR) {
+            RoleCredential.GITHUB_READ.validateToken(credentials, environment);
+        }
         environment.addActiveProfile(roleProfile);
         var boundaries = new HashMap<String, Object>(Map.ofEntries(
+                Map.entry("triage.github.writer-active", writer),
                 Map.entry("spring.main.web-application-type", role == RuntimeRole.API ? "servlet" : "none"),
                 Map.entry("spring.ai.model.chat", "none"),
                 Map.entry("spring.flyway.enabled", role == RuntimeRole.API),
@@ -102,7 +110,7 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         }
     }
 
-    private static void requireOwnedCredentials(Binder binder, ConfigurableEnvironment environment, RuntimeRole role) {
+    private static CredentialProperties requireOwnedCredentials(Binder binder, ConfigurableEnvironment environment, RuntimeRole role) {
         CredentialProperties credentials;
         try {
             credentials = binder.bindOrCreate("triage.credentials", CredentialProperties.class);
@@ -118,6 +126,7 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         if (role == RuntimeRole.API) {
             RoleCredential.WEBHOOK.requireWebhookSecret(credentials, environment);
         }
+        return credentials;
     }
 
     private static void requireExplicitDatabase(Binder binder) {

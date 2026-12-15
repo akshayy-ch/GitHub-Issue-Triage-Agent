@@ -26,10 +26,16 @@ public final class PostgresFixture {
 
     public static SpringApplication application(PostgreSQLContainer postgres, String jdbcUrl, RuntimeRole role,
                                                 String password, String webhookSecret) {
+        return application(postgres, jdbcUrl, role, password, webhookSecret, Map.of());
+    }
+
+    public static SpringApplication application(PostgreSQLContainer postgres, String jdbcUrl, RuntimeRole role,
+                                                String password, String webhookSecret, Map<String,Object> extra) {
         var application = new SpringApplication(TriageAgentApplication.class);
         var environment = new StandardEnvironment();
         var variables = new java.util.HashMap<String, Object>();
         variables.put("TRIAGE_WORKER_ENABLED", "false");
+        variables.putAll(extra);
         if (role != RuntimeRole.EXECUTOR) {
             variables.put("GITHUB_READ_TOKEN", "fixture-read");
         }

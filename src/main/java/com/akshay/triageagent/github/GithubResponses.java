@@ -9,10 +9,10 @@ import tools.jackson.databind.JsonNode;
 public final class GithubResponses {
     private GithubResponses() {}
 
-    public record Author(long id, String login) {}
+    public record Author(long id, String login, String type) {}
     public record Label(long id, String name, String color, String description) {}
     public record Issue(long id, int number, String title, String body, String state, Instant updatedAt,
-                        Author author, List<Label> labels, String url) {}
+                        Author author, String authorAssociation, List<Label> labels, String url) {}
     public record Comment(long id, String body, Author author, Instant updatedAt) {}
     public record Hit(long id, int number, String title, String state, String url, String excerpt, Instant updatedAt) {}
     public record Search(List<Hit> hits, boolean incomplete) {}
@@ -54,7 +54,8 @@ public final class GithubResponses {
 
     static Author author(JsonNode node) {
         var user = node.path("user");
-        return user.isNull() ? null : new Author(id(user), text(user, "login"));
+        return user.isNull() ? null : new Author(id(user), text(user, "login"),
+                user.has("type") ? text(user, "type") : null);
     }
 
     static Label label(JsonNode node) {

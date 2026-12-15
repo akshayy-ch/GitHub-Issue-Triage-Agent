@@ -31,7 +31,7 @@ class GithubTests {
             """;
     private static final String ITEM = """
             {"id":2,"number":3,"title":"title","state":"open","body":"%s","labels":[],
-             "html_url":"https://github.com/org/demo/issues/3","user":null,
+             "html_url":"https://github.com/org/demo/issues/3","user":null,"author_association":"NONE",
              "repository_url":"https://api.github.com/repos/org/demo","updated_at":"2026-01-01T00:00:00Z"}
             """;
     private final Instant now = Instant.parse("2026-01-01T00:00:00Z");

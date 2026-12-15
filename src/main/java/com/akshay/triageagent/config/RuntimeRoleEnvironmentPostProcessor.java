@@ -39,6 +39,29 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         rejectNamespace(environment, "spring.security.oauth2.client");
         var credentials = requireOwnedCredentials(binder, environment, role);
         requireExplicitDatabase(binder);
+        String processor = binder.bind("triage.worker.processor", String.class).orElse("fake");
+        if (!processor.equals("fake") && !processor.equals("gemini")) {
+            throw new IllegalStateException("Unknown triage.worker.processor");
+        }
+        for (String key : java.util.List.of("GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+                "GOOGLE_GENAI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_ENDPOINT", "GOOGLE_API_ENDPOINT")) {
+            var source = environment.getPropertySources().get("systemEnvironment");
+            if (environment.containsProperty(key) || (source != null && source.containsProperty(key))) {
+                throw new IllegalStateException("Alternate Google configuration is forbidden");
+            }
+        }
+        rejectNamespace(environment, "spring.ai.vertex.ai");
+        rejectNamespace(environment, "google.genai");
+        rejectNamespace(environment, "triage.gemini.base-url");
+        rejectNamespace(environment, "triage.gemini.endpoint");
+        if (processor.equals("gemini")) {
+            if (role != RuntimeRole.WORKER || !binder.bind("triage.worker.enabled", Boolean.class).orElse(true)) {
+                throw new IllegalStateException("Gemini requires an active worker");
+            }
+            RoleCredential.GEMINI.validateToken(credentials, environment);
+        }
 
         boolean writer = role == RuntimeRole.EXECUTOR && (org.springframework.util.StringUtils.hasLength(
                 credentials.githubExecutionToken()) || RoleCredential.GITHUB_EXECUTION.suppliedInProcessEnvironment(environment));
@@ -50,6 +73,7 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         environment.addActiveProfile(roleProfile);
         var boundaries = new HashMap<String, Object>(Map.ofEntries(
                 Map.entry("triage.github.writer-active", writer),
+                Map.entry("triage.worker.processor", processor),
                 Map.entry("spring.main.web-application-type", role == RuntimeRole.API ? "servlet" : "none"),
                 Map.entry("spring.ai.model.chat", "none"),
                 Map.entry("spring.flyway.enabled", role == RuntimeRole.API),

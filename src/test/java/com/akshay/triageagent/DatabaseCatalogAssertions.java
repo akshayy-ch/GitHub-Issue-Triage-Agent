@@ -14,7 +14,7 @@ final class DatabaseCatalogAssertions {
         assertThat(jdbc.queryForList("""
                 SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
                 """, String.class)).containsExactlyInAnyOrder("flyway_schema_history", "webhook_deliveries",
-                "triage_jobs", "triage_runs", "tool_invocations", "proposed_actions", "action_executions");
+                "triage_jobs", "triage_runs", "tool_invocations", "proposed_actions", "action_executions", "model_invocations");
 
         // Verify shared type families without copying all column definitions into the test.
         var columns = jdbc.queryForMap("""
@@ -57,6 +57,7 @@ final class DatabaseCatalogAssertions {
                 """, String.class);
         // PostgreSQL confdeltype codes a = NO ACTION, c = CASCADE.
         assertThat(references).containsExactlyInAnyOrder(
+                "fk_model_run model_invocations(run_id) -> triage_runs(id) c",
                 "fk_jobs_delivery triage_jobs(delivery_id) -> webhook_deliveries(id) a",
                 "fk_runs_job triage_runs(job_id) -> triage_jobs(id) a",
                 "fk_invocations_run tool_invocations(run_id) -> triage_runs(id) c",
@@ -81,6 +82,7 @@ final class DatabaseCatalogAssertions {
         assertThat(indexes).extracting(Index::signature).containsExactlyInAnyOrder(
                 "webhook_deliveries_pkey webhook_deliveries(id) p",
                 "triage_jobs_pkey triage_jobs(id) p",
+                "model_invocations_pkey model_invocations(run_id,turn) p",
                 "triage_runs_pkey triage_runs(id) p",
                 "tool_invocations_pkey tool_invocations(id) p",
                 "proposed_actions_pkey proposed_actions(id) p",

@@ -71,6 +71,7 @@ class RuntimeRoleIsolationTests {
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.agent.GeminiTransport.class)).isEmpty();
             assertThat(context.getBeansOfType(ClientRegistrationRepository.class)).isEmpty();
             assertThat(context.getBeansOfType(ReactiveClientRegistrationRepository.class)).isEmpty();
             assertThat(context.getBeansOfType(Flyway.class)).isEmpty();
@@ -127,6 +128,7 @@ class RuntimeRoleIsolationTests {
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.agent.GeminiTransport.class)).isEmpty();
         }
         try (var context = application(Map.of("TRIAGE_RUNTIME_ROLE", "worker", "GITHUB_READ_TOKEN", ""))
                 .run(location, "--triage.runtime.role=executor")) {
@@ -259,6 +261,31 @@ class RuntimeRoleIsolationTests {
         assertRejected(apiEnvironment().withProperty(CREDENTIALS + "github-read-token", "other"), "GITHUB_READ_TOKEN");
         assertRejected(environment().withProperty(ROLE, "executor")
                 .withProperty(CREDENTIALS + "github-execution-token", MARKER), "GITHUB_EXECUTION_TOKEN");
+    }
+
+    @Test
+    void geminiRequiresExactBindingAndWorker() {
+        for (String value : new String[]{"", "other"}) {
+            var env = environment().withProperty(ROLE,"worker")
+                    .withProperty("triage.worker.processor","gemini")
+                    .withProperty(CREDENTIALS + "gemini-api-key",value);
+            env.getPropertySources().addLast(systemEnvironment(Map.of("GEMINI_API_KEY",MARKER)));
+            assertRejected(env,"GEMINI_API_KEY");
+        }
+        assertRejected(environment().withProperty(ROLE,"worker").withProperty("triage.worker.processor","gemini"),
+                "GEMINI_API_KEY");
+        assertRejected(apiEnvironment().withProperty("triage.worker.processor","gemini"),"active worker");
+        assertRejected(environment().withProperty(ROLE,"executor").withProperty("triage.worker.processor","gemini"),
+                "active worker");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"GOOGLE_API_KEY","GOOGLE_GENAI_USE_VERTEXAI","GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GEMINI_BASE_URL","GOOGLE_VERTEX_BASE_URL","GEMINI_API_ENDPOINT"})
+    void alternateCredentialsRejected(String key) {
+        var env=environment().withProperty(ROLE,"executor");
+        env.getPropertySources().addLast(systemEnvironment(Map.of(key,MARKER)));
+        assertRejected(env,"Alternate Google");
     }
 
     private static MockEnvironment apiEnvironment() {

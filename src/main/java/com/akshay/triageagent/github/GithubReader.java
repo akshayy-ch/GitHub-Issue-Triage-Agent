@@ -19,7 +19,7 @@ public final class GithubReader {
         var node = http.get(http.issue(number));
         if (issueNumber(node) != number || node.has("pull_request")) throw new MalformedResponse();
         return new Issue(id(node), number, text(node, "title"), nullable(node, "body"), text(node, "state"),
-                updated(node), author(node), labels(node.path("labels")), text(node, "html_url"));
+                updated(node), author(node), text(node, "author_association"), labels(node.path("labels")), text(node, "html_url"));
     }
 
     public synchronized List<Label> listLabels() {

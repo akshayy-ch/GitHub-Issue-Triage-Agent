@@ -18,8 +18,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 public final class JobQueue {
     // Read the installed artifacts' manifest metadata without constructing a model or provider.
-    private static final String BOOT_VERSION = SpringBootVersion.getVersion();
-    private static final String AI_VERSION = ChatModel.class.getPackage().getImplementationVersion();
+    static final String BOOT_VERSION = SpringBootVersion.getVersion();
+    static final String AI_VERSION = ChatModel.class.getPackage().getImplementationVersion();
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
@@ -98,6 +98,32 @@ public final class JobQueue {
         }
     }
 
+    <T> T guarded(JobContext job, Supplier<T> writes) {
+        return transaction(() -> {
+            lock(job);
+            verify(job);
+            T result = writes.get();
+            verify(job);
+            return result;
+        });
+    }
+
+    void finalizeAgent(JobContext job, String skip, Runnable writes) {
+        transaction(() -> {
+            lock(job);
+            verify(job);
+            writes.run();
+            job.check();
+            int rows = jdbc.update("""
+                    UPDATE triage_jobs SET status=?, skip_reason=?, locked_by=NULL, locked_until=NULL,
+                        last_heartbeat_at=NULL, last_error=NULL, error_class=NULL, updated_at=clock_timestamp()
+                    """ + LIVE, skip == null ? "SUCCEEDED" : "SKIPPED", skip, job.jobId(), job.leaseVersion());
+            if (rows != 1) throw new LostLeaseException();
+            job.check();
+            return rows;
+        });
+    }
+
     void heartbeat(JobContext job) {
         transaction(() -> {
             lock(job);
@@ -156,16 +182,21 @@ public final class JobQueue {
         transaction(() -> {
             lock(job);
             verify(job);
+            String reason = failure instanceof com.akshay.triageagent.agent.RunLimit limit
+                    ? limit.reason() : "MODEL_ERROR";
             jdbc.update("""
-                    UPDATE triage_runs SET status=?, termination_reason=?, error=?, completed_at=clock_timestamp()
+                    UPDATE triage_runs SET status=?, termination_reason=CASE WHEN model_name IS NULL THEN ? ELSE ? END,
+                        latency_ms=CASE WHEN model_name IS NOT NULL THEN
+                            greatest(0,extract(epoch FROM clock_timestamp()-started_at)*1000)::bigint ELSE latency_ms END,
+                        error=?, completed_at=clock_timestamp()
                     WHERE job_id=? AND lease_version=? AND status='RUNNING'
-                    """, failure == null ? "COMPLETED" : "FAILED", failure == null ? "COMPLETED" : null,
+                    """, failure == null ? "COMPLETED" : "FAILED", failure == null ? "COMPLETED" : null, reason,
                     diagnostic, job.jobId(), job.leaseVersion());
             databaseWrites.run();
             job.check();
             // The job row is locked and fenced. Only consecutive unguided refunds advance the delay.
             int minutes = 0;
-            String detail = diagnostic;
+            String detail = failure instanceof SnapshotFailure malformed ? malformed.category() : diagnostic;
             if (refund && failure instanceof RateLimitedException limit && limit.unguided()) {
                 String previous = jdbc.queryForObject("SELECT last_error FROM triage_jobs WHERE id=?",
                         String.class, job.jobId());

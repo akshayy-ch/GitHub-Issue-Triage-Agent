@@ -62,6 +62,7 @@ class WorkerTests {
             if (failed) {
                 throw new RetryableException();
             }
+            return () -> queue.complete(ctx, () -> {});
         }, mock(QueueMetrics.class), settings, 30000)) {
             worker.dispatch();
             assertThat(started.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();

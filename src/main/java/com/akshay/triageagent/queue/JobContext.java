@@ -8,8 +8,20 @@ public record JobContext(UUID jobId, UUID deliveryId, long leaseVersion, int att
     public static final class Cancellation {
         private final AtomicBoolean cancelled = new AtomicBoolean();
 
-        public void cancel() {
-            cancelled.set(true);
+        private Runnable listener;
+
+        public synchronized void register(Runnable action) {
+            if (listener != null) throw new IllegalStateException("Cancellation already registered");
+            if (cancelled.get()) throw new LostLeaseException();
+            listener = action;
+        }
+
+        public synchronized void remove(Runnable action) {
+            if (listener == action) listener = null;
+        }
+
+        public synchronized void cancel() {
+            if (cancelled.compareAndSet(false, true) && listener != null) listener.run();
         }
 
         public boolean cancelled() {
@@ -17,7 +29,7 @@ public record JobContext(UUID jobId, UUID deliveryId, long leaseVersion, int att
         }
     }
 
-    void check() {
+    public void check() {
         if (cancellation.cancelled() || Thread.currentThread().isInterrupted()) {
             throw new LostLeaseException();
         }

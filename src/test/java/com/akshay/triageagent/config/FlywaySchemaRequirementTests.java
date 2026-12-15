@@ -17,7 +17,8 @@ class FlywaySchemaRequirementTests {
             sql(3, "3", "V3__triage_runs.sql"),
             sql(4, "4", "V4__tool_invocations.sql"),
             sql(5, "5", "V5__proposed_actions.sql"),
-            sql(6, "6", "V6__action_executions.sql"));
+            sql(6, "6", "V6__action_executions.sql"),
+            sql(7, "7", "V7__model_invocations.sql"));
 
     @Test
     void onlyTheCompleteOrderedReleaseSatisfiesHistory() {
@@ -26,7 +27,7 @@ class FlywaySchemaRequirementTests {
         }
         assertThat(classify(RELEASE)).isEqualTo(READY);
         var newer = new ArrayList<>(RELEASE);
-        newer.add(sql(7, "10", "V10__future.sql"));
+        newer.add(sql(8, "10", "V10__future.sql"));
         assertThat(classify(newer)).isEqualTo(FAILED);
     }
 
@@ -37,7 +38,7 @@ class FlywaySchemaRequirementTests {
         assertThat(classify(List.of(marker))).isEqualTo(INCOMPLETE);
         entries.addFirst(marker);
         assertThat(classify(entries)).isEqualTo(READY);
-        entries.add(new Entry(7, null, "SQL", "R__unknown.sql", true));
+        entries.add(new Entry(8, null, "SQL", "R__unknown.sql", true));
         assertThat(classify(entries)).isEqualTo(FAILED);
         assertThat(classify(List.of(new Entry(0, null, "SCHEMA", "public", false)))).isEqualTo(FAILED);
     }

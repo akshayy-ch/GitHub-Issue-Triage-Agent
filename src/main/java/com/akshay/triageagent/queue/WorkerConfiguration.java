@@ -20,6 +20,7 @@ class WorkerConfiguration {
     }
 
     @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "triage.worker.processor", havingValue = "fake", matchIfMissing = true)
     FakeProcessor fakeProcessor(JobQueue queue, WorkerProperties worker) {
         return new FakeProcessor(queue, worker);
     }

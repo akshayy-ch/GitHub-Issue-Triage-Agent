@@ -54,7 +54,7 @@ public final class QueueWorker implements AutoCloseable {
 
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
-        LOG.info("Starting fake queue worker owner={} pid={}", owner, ProcessHandle.current().pid());
+        LOG.info("Starting queue worker owner={} pid={}", owner, ProcessHandle.current().pid());
         control.scheduleWithFixedDelay(() -> safely(queue::recover), 0, settings.reaperSeconds(), TimeUnit.SECONDS);
         control.scheduleWithFixedDelay(() -> safely(metrics::refresh), 0, 30, TimeUnit.SECONDS);
         control.execute(this::poll);
@@ -104,8 +104,9 @@ public final class QueueWorker implements AutoCloseable {
                     heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
             try {
                 Exception outcome = null;
+                Runnable completion = null;
                 try {
-                    processor.process(job);
+                    completion = processor.process(job);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return;
@@ -114,7 +115,7 @@ public final class QueueWorker implements AutoCloseable {
                 } catch (Exception failure) {
                     outcome = failure;
                 }
-                finalizeClaim(job, outcome);
+                finalizeClaim(job, outcome, completion);
             } finally {
                 pulse.cancel(false);
             }
@@ -134,12 +135,17 @@ public final class QueueWorker implements AutoCloseable {
         }
     }
 
-    private void finalizeClaim(JobContext job, Exception outcome) {
+    private void finalizeClaim(JobContext job, Exception outcome, Runnable completion) {
         for (int attempt = 0; attempt < 2; attempt++) {
             job.check();
             try {
                 if (outcome == null) {
-                    queue.complete(job, () -> {});
+                    try {
+                        completion.run();
+                    } catch (com.akshay.triageagent.agent.RunLimit expired) {
+                        outcome = expired;
+                        queue.fail(job, expired);
+                    }
                 } else {
                     queue.fail(job, outcome);
                 }

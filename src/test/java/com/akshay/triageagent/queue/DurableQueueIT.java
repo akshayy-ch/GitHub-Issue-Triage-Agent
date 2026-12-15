@@ -1,5 +1,15 @@
 package com.akshay.triageagent.queue;
 
+import com.akshay.triageagent.agent.*;
+import com.akshay.triageagent.github.GithubFailure;
+import com.akshay.triageagent.github.GithubReader;
+import com.akshay.triageagent.github.GithubResponses.*;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import static com.akshay.triageagent.agent.AgentFixtures.*;
+import static org.mockito.Mockito.*;
+
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -98,9 +108,164 @@ class DurableQueueIT {
 
     @BeforeEach
     void reset() {
+        jdbc.update("DELETE FROM proposed_actions");
         jdbc.update("DELETE FROM triage_runs");
         jdbc.update("DELETE FROM triage_jobs");
         jdbc.update("DELETE FROM webhook_deliveries");
+    }
+
+    private GeminiProcessor agent(GithubReader reader, ChatModel model) {
+        return new GeminiProcessor(jobs, jdbc, reader, loop(model,reader), LIMITS, PRICE, REDACT, List.of());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"closed","bot_author","maintainer_author","already_labeled","empty_issue","404","410"})
+    void prefilterCommitsWithoutARun(String reason) {
+        seed(1);
+        var reader = mock(GithubReader.class);
+        var model = mock(ChatModel.class);
+        var user = new Author(1,"human","User");
+        switch (reason) {
+            case "404", "410" -> {
+                var gone = mock(GithubFailure.class);
+                when(gone.status()).thenReturn(Integer.parseInt(reason));
+                when(gone.resourceUnavailable()).thenReturn(true);
+                when(reader.getIssue(1)).thenThrow(gone);
+            }
+            case "closed" -> when(reader.getIssue(1)).thenReturn(issue("a","b","closed",null,null));
+            case "bot_author" -> when(reader.getIssue(1)).thenReturn(issue("a","b","open",new Author(2,"x","Bot"),"NONE"));
+            case "maintainer_author" -> when(reader.getIssue(1)).thenReturn(issue("a","b","open",user,"MEMBER"));
+            case "already_labeled" -> when(reader.getIssue(1)).thenReturn(issue("a","b","open",user,"NONE",LABEL));
+            default -> when(reader.getIssue(1)).thenReturn(issue("a",null,"open",user,"NONE"));
+        }
+        agent(reader,model).process(claim()).run();
+        status("SKIPPED");
+        assertThat(jdbc.queryForObject("SELECT skip_reason FROM triage_jobs",String.class))
+                .isEqualTo(reason.startsWith("4") ? "issue_gone" : reason);
+        assertThat(jdbc.queryForObject("""
+                SELECT (SELECT count(*) FROM triage_runs)+(SELECT count(*) FROM model_invocations)
+                     +(SELECT count(*) FROM proposed_actions)+(SELECT count(*) FROM tool_invocations)
+                """,Long.class)).isZero();
+        verifyNoInteractions(model);
+        verify(reader,never()).listLabels();
+    }
+
+    @Test void stagesWithUsageAndEvidence() {
+        seed(1);
+        var reader=mock(GithubReader.class);
+        when(reader.getIssue(1)).thenReturn(open());
+        when(reader.listLabels()).thenReturn(List.of(LABEL));
+        when(reader.searchIssues(anyString(),anyBoolean())).thenAnswer(i -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new Search(List.of(new Hit(2,2,"fixture-private","open","url","ghp_synthetic",Instant.EPOCH)),false);
+        });
+        var calls = new AtomicInteger();
+        var job = claim();
+        var finish = agent(reader,twoTurns(calls)).process(job);
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(count("triage_jobs","PROCESSING")).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT locked_by IS NOT NULL AND locked_until > clock_timestamp()
+                  AND last_heartbeat_at IS NOT NULL FROM triage_jobs
+                """, Boolean.class)).isTrue();
+        assertThat(count("triage_runs","RUNNING")).isOne();
+        finish.run();
+        status("SUCCEEDED");
+        assertThat(jdbc.queryForObject("""
+                SELECT r.status='AWAITING_APPROVAL' AND r.termination_reason='COMPLETED'
+                 AND r.model_name='gemini-3.5-flash-lite' AND spring_ai_version='2.1.0'
+                 AND spring_boot_version='4.2.0' AND r.issue_body='body' AND r.tokens_in=24 AND r.tokens_out=10
+                 AND r.latency_ms>=0 AND r.snapshot_json->>'title'='A title' AND length(r.replay_hash)=64
+                 AND r.estimated_cost_usd=(SELECT sum(accounted_cost) FROM model_invocations)
+                 AND (SELECT count(*) FROM model_invocations WHERE disposition='OBSERVED')=2
+                 AND p.approval_status='PENDING_APPROVAL' AND p.issue_snapshot_hash=? AND p.proposed_labels[1]='bug'
+                 AND t.step_index=1 AND t.success AND t.result_json::text NOT LIKE '%fixture-private%'
+                 AND t.result_json::text NOT LIKE '%ghp_synthetic%' AND t.result_json::text LIKE '%redacted%'
+                FROM triage_runs r JOIN proposed_actions p ON r.id=p.run_id AND r.job_id=p.job_id
+                JOIN tool_invocations t ON t.run_id=r.id
+                """, Boolean.class, SnapshotHash.review(open()))).isTrue();
+        assertThatThrownBy(finish::run).isInstanceOf(LostLeaseException.class);
+    }
+
+    @Test void staleSkipAndStaleToolAreRejected() {
+        seed(1);
+        var first = claim();
+        var reader = mock(GithubReader.class);
+        when(reader.getIssue(1)).thenReturn(issue("x",null,"closed",null,null));
+        Runnable skip = agent(reader,mock(ChatModel.class)).process(first);
+        expire();
+        assertThatThrownBy(skip::run).isInstanceOf(LostLeaseException.class);
+        jobs.recover();
+        due();
+        var second = claim();
+        var store=new RunStore(jdbc,jobs,second,PRICE);
+        store.start(open(),prompts(),"v1");
+        expire();
+        assertThatThrownBy(() -> store.tool(new RunJournal.Tool(1,"{}","{}",2,true,null)))
+                .isInstanceOf(LostLeaseException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM tool_invocations",Integer.class)).isZero();
+    }
+
+    @ParameterizedTest @ValueSource(booleans={true,false})
+    void lossDuringInferenceOrSearch(boolean duringSearch) {
+        seed(1);
+        var job = claim();
+        var reader = mock(GithubReader.class);
+        when(reader.getIssue(1)).thenReturn(open());
+        when(reader.listLabels()).thenReturn(List.of(LABEL));
+        when(reader.searchIssues(anyString(),anyBoolean())).thenAnswer(i -> {
+            job.cancellation().cancel();
+            return new Search(List.of(),false);
+        });
+        var proc = agent(reader,p -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (!duringSearch) job.cancellation().cancel();
+            return response(request("findSimilarIssues",ARGS),10);
+        });
+        assertThatThrownBy(() -> proc.process(job)).isInstanceOf(LostLeaseException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM tool_invocations",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isZero();
+        expire();
+        jobs.recover();
+        assertThat(jdbc.queryForObject("SELECT termination_reason FROM triage_runs",String.class)).isEqualTo("LEASE_LOST");
+    }
+
+    @Test void stagingRollsBackAndCanRetryOnlyDatabaseWork() {
+        seed(1);
+        var job=claim();
+        var reader=mock(GithubReader.class);
+        when(reader.getIssue(1)).thenReturn(open());
+        when(reader.listLabels()).thenReturn(List.of(LABEL));
+        var calls=new AtomicInteger();
+        var stage=agent(reader,p -> {
+            calls.incrementAndGet();
+            return response(new AssistantMessage(RESULT),12);
+        }).process(job);
+        jdbc.execute("ALTER TABLE triage_jobs ADD CONSTRAINT reject_fixture CHECK (status<>'SUCCEEDED')");
+        try {
+            assertThatThrownBy(stage::run).isInstanceOf(DataIntegrityViolationException.class);
+            assertThat(count("triage_runs","RUNNING")).isOne();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isZero();
+        } finally {
+            jdbc.execute("ALTER TABLE triage_jobs DROP CONSTRAINT reject_fixture");
+        }
+        stage.run();
+        assertThat(calls.get()).isOne();
+        status("SUCCEEDED");
+    }
+
+    @Test void explicitWorkerBootsWithNoWorkAndNoProviderRequest() {
+        try (var worker = PostgresFixture.application(POSTGRES,url,RuntimeRole.WORKER,PASSWORD,null,
+                java.util.Map.of("GEMINI_API_KEY","synthetic-key"))
+                .run("--triage.worker.enabled=true","--triage.worker.processor=gemini",
+                        "--triage.pricing.model=gemini-3.5-flash-lite","--triage.pricing.version=fixture",
+                        "--triage.pricing.categories=ALL_TOKENS_UPPER_BOUND_V1","--triage.pricing.synthetic-only=true",
+                        "--triage.pricing.usd-per-million=1")) {
+            assertThat(worker.getBean(TriageProcessor.class)).isInstanceOf(GeminiProcessor.class);
+            assertThat(worker.getBeansOfType(FakeProcessor.class)).isEmpty();
+            assertThat(worker.getBeansOfType(GeminiTransport.class)).hasSize(1);
+            assertThat(worker.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
+        }
     }
 
     private void seed(int count) {
@@ -549,6 +714,7 @@ class DurableQueueIT {
             if (!release.await(5, SECONDS)) {
                 throw new RetryableException();
             }
+            return () -> jobs.complete(job, () -> {});
         });
         var closer = Executors.newSingleThreadExecutor();
         try {
@@ -599,6 +765,7 @@ class DurableQueueIT {
             } finally {
                 exited.countDown();
             }
+            return () -> jobs.complete(job, () -> {});
         })) {
             worker.dispatch();
             assertThat(entered.await(5, SECONDS)).isTrue();
@@ -625,6 +792,7 @@ class DurableQueueIT {
                 case 2 -> throw new IllegalArgumentException("fixture");
                 default -> job.check();
             }
+            return () -> jobs.complete(job, () -> {});
         })) {
             worker.start();
             assertThat(entered.await(5, SECONDS)).isTrue();

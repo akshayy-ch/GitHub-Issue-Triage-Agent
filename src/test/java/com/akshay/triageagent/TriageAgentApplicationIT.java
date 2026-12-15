@@ -285,9 +285,10 @@ class TriageAgentApplicationIT {
             """
             INSERT INTO public.flyway_schema_history
                 (installed_rank, version, description, type, script, installed_by, execution_time, success)
-            VALUES (7, '7', 'future', 'SQL', 'V7__future.sql', 'fixture', 1, true)
+            VALUES (8, '8', 'future', 'SQL', 'V8__future.sql', 'fixture', 1, true)
             """,
             "DROP TABLE public.action_executions",
+            "DROP TABLE public.model_invocations",
             "ALTER TABLE public.flyway_schema_history DROP COLUMN script",
             "ALTER TABLE public.flyway_schema_history ALTER COLUMN success TYPE text USING success::text",
             "ALTER TABLE public.flyway_schema_history RENAME TO original; CREATE VIEW public.flyway_schema_history AS SELECT * FROM public.original",
@@ -437,6 +438,21 @@ class TriageAgentApplicationIT {
 
 
     @Test
+    void upgradesFromSixWithoutInventingHistoricalUsage() {
+        var jdbc = fixtureJdbc();
+        Flyway.configure().dataSource(jdbc.getDataSource()).target("6").load().migrate();
+        UUID delivery = insertDelivery(jdbc, "upgrade", "issues", "opened", 42);
+        UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "c".repeat(64));
+        UUID run = insertRun(jdbc, job, 1L);
+        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isOne();
+        assertSuccessfulMigrations(jdbc);
+        assertThat(jdbc.queryForObject("SELECT snapshot_json IS NULL AND replay_hash IS NULL FROM triage_runs WHERE id=?",
+                Boolean.class, run)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM model_invocations", Integer.class)).isZero();
+        DatabaseCatalogAssertions.verifyTables(jdbc);
+    }
+
+    @Test
     void apiRestartRetainsMigrationHistoryAndTableIdentity() {
         Map<String, Object> tableIdentity;
         List<Map<String, Object>> history;
@@ -467,7 +483,7 @@ class TriageAgentApplicationIT {
             var history = assertSuccessfulMigrations(jdbc(context));
             for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
                     "V3__triage_runs.sql", "V4__tool_invocations.sql",
-                    "V5__proposed_actions.sql", "V6__action_executions.sql"}) {
+                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -1119,7 +1135,9 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "5", "script", "V5__proposed_actions.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "6", "script", "V6__action_executions.sql", "success", true)));
+                        "version", "6", "script", "V6__action_executions.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "7", "script", "V7__model_invocations.sql", "success", true)));
         return history;
     }
 

@@ -6,7 +6,7 @@ import org.slf4j.MDC;
 
 record FakeProcessor(JobQueue queue, WorkerProperties settings) implements TriageProcessor {
     @Override
-    public void process(JobContext job) throws InterruptedException {
+    public Runnable process(JobContext job) throws InterruptedException {
         job.check();
         if (job.issueNumber() == null) {
             throw new FatalException();
@@ -24,5 +24,6 @@ record FakeProcessor(JobQueue queue, WorkerProperties settings) implements Triag
             // Use the database-enforced minimum delay for the synthetic throttle.
             case THROTTLED -> throw new RateLimitedException(Instant.EPOCH);
         }
+        return () -> queue.complete(job, () -> {});
     }
 }

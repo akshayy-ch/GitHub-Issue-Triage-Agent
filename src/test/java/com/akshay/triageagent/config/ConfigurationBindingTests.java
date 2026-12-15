@@ -52,7 +52,7 @@ class ConfigurationBindingTests {
             assertThat(context).hasNotFailed();
             assertThat(context.getBean(RuntimeProperties.class).role()).isEqualTo(RuntimeRole.WORKER);
             assertThat(context.getBean(RepositoryProperties.class).fullName()).isEqualTo("sample-org/triage.sandbox");
-            assertThat(context.getBean(GeminiProperties.class).model()).isEqualTo("gemini-3.8-flash");
+            assertThat(context.getBean(GeminiProperties.class).model()).isEqualTo("gemini-3.5-flash-lite");
 
             var agent = context.getBean(AgentProperties.class);
             assertThat(agent.maxModelTurns()).isEqualTo(5);

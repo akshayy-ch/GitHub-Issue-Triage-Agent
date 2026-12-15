@@ -4,10 +4,10 @@ import java.text.Normalizer;
 import java.util.Locale;
 import java.util.Set;
 
-final class SearchKeywords {
+public final class SearchKeywords {
     private static final Set<String> OPERATORS = Set.of("AND", "OR", "NOT");
 
-    static String clean(String input) {
+    public static String clean(String input) {
         if (input == null || input.length() > 8192) throw new IllegalArgumentException("Invalid keywords");
         StringBuilder result = new StringBuilder();
         String normalized = Normalizer.normalize(input, Normalizer.Form.NFKC);
@@ -28,7 +28,7 @@ final class SearchKeywords {
         return result.toString();
     }
 
-    static String clip(String value, int length) {
+    public static String clip(String value, int length) {
         if (value == null || value.length() <= length) return value;
         return value.substring(0, Character.isHighSurrogate(value.charAt(length - 1)) ? length - 1 : length);
     }

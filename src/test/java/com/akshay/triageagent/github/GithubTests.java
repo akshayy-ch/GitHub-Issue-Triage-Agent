@@ -184,6 +184,101 @@ class GithubTests {
                 limit -> assertThat(limit.retryAt()).isEqualTo(now.plusSeconds(seconds)));
     }
 
+    @Test void keywordBoundaryCannotReturnAnEmptyQueryOrAnOperator() {
+        String letter = "\uD801\uDC00"; // U+10400, a supplementary letter
+        assertThat(SearchKeywords.clean(letter.repeat(101))).isEqualTo(letter.repeat(100));
+        assertThat(SearchKeywords.clean("x".repeat(198) + " " + letter)).isEqualTo("x".repeat(198));
+        assertThat(SearchKeywords.clean("x".repeat(196) + " nothing")).isEqualTo("x".repeat(196));
+        assertThat(SearchKeywords.clean("x".repeat(200) + " word")).isEqualTo("x".repeat(200));
+        for (String input : List.of("", "AND or NOT", "\uD801", "\uDC00", "repo:foo -bar")) {
+            assertThatIllegalArgumentException().isThrownBy(() -> reader.searchIssues(input, false));
+        }
+        server.verify(0, getRequestedFor(urlPathEqualTo("/search/issues")));
+    }
+
+    @Test void numericAliasesCannotEstablishRepositoryIdentity() {
+        String alias = "/repositories/1300192";
+        server.stubFor(get(LABELS + 1).willReturn(okJson(LABEL)
+                .withHeader("Link", link(alias + "/labels?per_page=100&page=2"))));
+        server.stubFor(get(COMMENTS + "?per_page=100&page=1").willReturn(okJson("[]")
+                .withHeader("Link", link(alias + "/issues/3/comments?page=2&per_page=100"))));
+        assertThatThrownBy(reader::listLabels).isInstanceOf(MalformedResponse.class);
+        assertThatThrownBy(() -> writer.listComments(3)).isInstanceOf(MalformedResponse.class);
+        server.verify(0, getRequestedFor(urlPathMatching("/repositories/.*")));
+        server.stubFor(get(LABELS + 1).willReturn(okJson("[]")));
+        assertThat(reader.listLabels()).isEmpty();
+    }
+
+    @Test void acceptsMultipleCanonicalRelationsAndReorderedParameters() {
+        String next = link(ROOT + "/labels?page=2&per_page=100");
+        server.stubFor(get(LABELS + 1).willReturn(okJson("[]")
+                .withHeader("Link", next + ", " + next.replace("next", "last"))));
+        String prev = link(LABELS + 1).replace("next", "prev");
+        server.stubFor(get(LABELS + 2).willReturn(okJson(LABEL)
+                .withHeader("Link", prev + ", " + prev.replace("prev", "first"))));
+        assertThat(reader.listLabels()).hasSize(1);
+        server.verify(1, getRequestedFor(urlEqualTo(LABELS + 2)));
+    }
+
+    @Test void factoryDeadlineInterruptsBodyAfterFirstByte() throws Exception {
+        server.stubFor(get("/stream").willReturn(okJson(ITEM.formatted("x".repeat(32768)))
+                .withChunkedDribbleDelay(16, 4000)));
+        try (var jdk = java.net.http.HttpClient.newHttpClient()) {
+            var factory = new org.springframework.http.client.JdkClientHttpRequestFactory(jdk);
+            factory.setReadTimeout(Duration.ofMillis(1500));
+            var uri = java.net.URI.create("http://127.0.0.1:" + server.port() + "/stream");
+            var request = factory.createRequest(uri, org.springframework.http.HttpMethod.GET);
+            // Gzip buffering could conceal the first chunk until after the deadline.
+            request.getHeaders().set("Accept-Encoding", "identity");
+            long start = System.nanoTime();
+            try (var response = request.execute()) {
+                var stream = response.getBody();
+                assertThat(stream.read()).isEqualTo((int) '{');
+                assertThatThrownBy(stream::readAllBytes).isInstanceOf(java.io.IOException.class);
+                assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(3));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void postDeadlineCoversHeadersAndBodyWithoutReplay(boolean delayHeaders) {
+        var response = okJson(COMMENT).withStatus(201);
+        if (delayHeaders) response.withFixedDelay(3500);
+        else response.withChunkedDribbleDelay(14, 3500);
+        server.stubFor(post(COMMENTS).willReturn(response));
+        var impatient = new GithubWriter(client("fixture-write", 900));
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> impatient.postComment(3, "marker"))
+                .isExactlyInstanceOf(RetryableException.class).hasNoCause();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(3));
+        server.verify(1, postRequestedFor(urlEqualTo(COMMENTS)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "Thu, 01 Jan 2026 00:00:00 GMT"})
+    void immediateGuidanceIsStillThrottleEvidence(String retry) {
+        throttle(403, retry, "12", null, "", 60);
+        throttle(429, retry, null, null, "", 60);
+    }
+
+    @Test void expiredDateStillIdentifiesThrottleWithoutUsableDelay() {
+        throttle(403, "Wed, 31 Dec 2025 23:59:59 GMT", null, null, "", 60);
+    }
+
+    @Test void resetRequiresExhaustionOnForbiddenAndCannotShortenRetryAfter() {
+        String future = Long.toString(now.plusSeconds(90).getEpochSecond());
+        throttle(403, "0", "0", future, "", 90);
+        throttle(403, "120", "0", future, "", 120);
+        throttle(403, "bad", "0", future, "", 90);
+        throttle(403, "bad", "0", Long.toString(now.getEpochSecond() - 1), "", 60);
+        for (String invalid : List.of("bad", "-1", "999999999999999999999999")) {
+            server.stubFor(get(ISSUE).willReturn(aResponse().withStatus(403).withHeader("Retry-After", invalid)
+                    .withHeader("X-RateLimit-Remaining", "12").withHeader("X-RateLimit-Reset", future)));
+            assertThatThrownBy(() -> reader.getIssue(3)).isInstanceOf(GithubFailure.class);
+        }
+    }
+
     @Test void protocol() {
         for (String bad : List.of("{}", "[", "{\"number\":3}", "null", "[]", "{\"id\":2,\"id\":3}")) {
             server.stubFor(get(ISSUE).willReturn(okJson(bad)));

@@ -151,14 +151,14 @@ final class GithubHttp {
     private RuntimeException classify(int status, HttpHeaders h, long remaining, byte[] error) {
         if (status == 403 || status == 429) {
             var now = clock.instant();
-            String retry = h.getFirst(HttpHeaders.RETRY_AFTER);
-            long delay = seconds(retry, now);
+            // A valid Retry-After identifies throttling even if its deadline has already passed.
+            long delay = seconds(h.getFirst(HttpHeaders.RETRY_AFTER), now);
             long reset = number(h.getFirst("X-RateLimit-Reset"));
             if ((remaining == 0 || (status == 429 && remaining < 0))
                     && reset > now.getEpochSecond() && reset <= 253402300799L) {
                 delay = Math.max(delay, reset - now.getEpochSecond());
             }
-            if (status == 429 || remaining == 0 || delay > 0 || throttleMessage(error)) {
+            if (status == 429 || remaining == 0 || delay >= 0 || throttleMessage(error)) {
                 if (delay <= 0) return RateLimitedException.withoutGuidance(now);
                 Instant at = now.plusSeconds(delay);
                 return new RateLimitedException(at.getEpochSecond() == 253402300799L
@@ -189,8 +189,8 @@ final class GithubHttp {
         long seconds = number(value);
         if (seconds < 0) {
             try {
-                seconds = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
-                        .toEpochSecond() - now.getEpochSecond();
+                seconds = Math.max(0, ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
+                        .toEpochSecond() - now.getEpochSecond());
             } catch (java.time.DateTimeException ignored) {
                 return -1;
             }

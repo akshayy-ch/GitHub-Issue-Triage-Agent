@@ -69,6 +69,16 @@ class GithubTests {
         assertThatIllegalArgumentException().isThrownBy(() -> writer.postComment(-1, "body"));
     }
 
+    @Test void verifiedRepositoryAndBranch() {
+        String sha="a".repeat(40);
+        server.stubFor(get(ROOT).willReturn(okJson("{\"full_name\":\"org/demo\",\"default_branch\":\"release/main\"}")));
+        server.stubFor(get(urlPathMatching(ROOT+"/branches/release(%2F|/)main")).willReturn(okJson(
+                "{\"name\":\"release/main\",\"commit\":{\"sha\":\""+sha+"\"}}")));
+        assertThat(reader.defaultRevision()).isEqualTo(sha);
+        server.stubFor(get(ROOT).willReturn(okJson("{\"full_name\":\"other/demo\",\"default_branch\":\"main\"}")));
+        assertThatThrownBy(reader::defaultRevision).isInstanceOf(MalformedResponse.class);
+    }
+
     @Test void writesAndHistory() {
         server.stubFor(post(ISSUE + "/labels").willReturn(okJson(LABEL)));
         server.stubFor(post(COMMENTS).willReturn(okJson(COMMENT).withStatus(201)));

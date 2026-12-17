@@ -53,11 +53,17 @@ final class DatabaseCatalogAssertions {
                 WHERE f.contype = 'f' AND f.convalidated AND target.indisunique AND target.indisvalid
                     AND child.relnamespace = 'public'::regnamespace AND parent.relnamespace = child.relnamespace
                 GROUP BY f.oid, f.conname, f.confdeltype, child.relname, parent.relname
-                HAVING bool_and(a.attnotnull AND a.atttypid = 'uuid'::regtype AND a.atttypid = b.atttypid)
+                HAVING bool_and(a.attnotnull AND a.atttypid = b.atttypid AND a.atttypid = CASE a.attname
+                    WHEN 'issue_number' THEN 'integer'::regtype
+                    WHEN 'repository_key' THEN 'text'::regtype
+                    ELSE 'uuid'::regtype END)
                 """, String.class);
         // PostgreSQL confdeltype codes a = NO ACTION, c = CASCADE.
         assertThat(references).containsExactlyInAnyOrder(
                 "fk_model_run model_invocations(run_id) -> triage_runs(id) c",
+                "fk_proposal_delivery proposed_actions(job_id,delivery_id) -> triage_jobs(id,delivery_id) a",
+                "fk_proposal_repo_issue proposed_actions(delivery_id,repository_key,issue_number) -> webhook_deliveries(id,repository_key,issue_number) a",
+                "fk_proposal_run_issue proposed_actions(run_id,issue_number) -> triage_runs(id,issue_number) a",
                 "fk_jobs_delivery triage_jobs(delivery_id) -> webhook_deliveries(id) a",
                 "fk_runs_job triage_runs(job_id) -> triage_jobs(id) a",
                 "fk_invocations_run tool_invocations(run_id) -> triage_runs(id) c",
@@ -81,6 +87,11 @@ final class DatabaseCatalogAssertions {
                 rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)));
         assertThat(indexes).extracting(Index::signature).containsExactlyInAnyOrder(
                 "webhook_deliveries_pkey webhook_deliveries(id) p",
+                "uq_delivery_identity webhook_deliveries(id,repository_key,issue_number) u",
+                "uq_job_delivery triage_jobs(id,delivery_id) u",
+                "uq_run_issue triage_runs(id,issue_number) u",
+                "idx_proposal_history proposed_actions(repository_key,issue_number,job_id) index",
+                "uq_pending_issue proposed_actions(repository_key,issue_number) unique",
                 "triage_jobs_pkey triage_jobs(id) p",
                 "model_invocations_pkey model_invocations(run_id,turn) p",
                 "triage_runs_pkey triage_runs(id) p",
@@ -110,6 +121,7 @@ final class DatabaseCatalogAssertions {
                 case "uq_active_job" -> index.matches(jdbc, "PENDING", "PROCESSING", "RETRY_WAIT");
                 case "idx_jobs_due", "idx_exec_due" -> index.matches(jdbc, "PENDING", "RETRY_WAIT");
                 case "idx_jobs_leases", "idx_exec_leases" -> index.matches(jdbc, "PROCESSING");
+                case "uq_pending_issue" -> index.matches(jdbc,"PENDING_APPROVAL");
                 case "uq_live_proposal" -> index.matches(jdbc, "PENDING_APPROVAL", "APPROVED");
                 default -> assertThat(index.predicate).as(index.name).isNull();
             }

@@ -19,7 +19,8 @@ class FlywaySchemaRequirementTests {
             sql(5, "5", "V5__proposed_actions.sql"),
             sql(6, "6", "V6__action_executions.sql"),
             sql(7, "7", "V7__model_invocations.sql"),
-            sql(8, "8", "V8__accounting_integrity.sql"));
+            sql(8, "8", "V8__accounting_integrity.sql"),
+            sql(9, "9", "V9__issue_proposal_staging.sql"));
 
     @Test
     void onlyTheCompleteOrderedReleaseSatisfiesHistory() {

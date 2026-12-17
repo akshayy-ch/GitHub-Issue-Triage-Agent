@@ -1,6 +1,7 @@
 package com.akshay.triageagent.queue;
 
 import java.util.List;
+import com.akshay.triageagent.snapshot.RepositorySnapshotManager;
 
 import com.akshay.triageagent.agent.*;
 import com.akshay.triageagent.config.*;
@@ -30,13 +31,24 @@ class GeminiConfiguration {
         return new GeminiTransport(credentials.geminiApiKey());
     }
 
+    @Bean(initMethod="start",destroyMethod="close")
+    RepositorySnapshotManager snapshots(GithubReader reader,
+            RepositoryProperties repository,CredentialProperties credentials) {
+        return new RepositorySnapshotManager(reader,
+                new com.akshay.triageagent.github.GithubArchiveDownloader(repository,credentials.githubReadToken()));
+    }
+
     @Bean
     GeminiProcessor geminiProcessor(JobQueue queue, JdbcTemplate jdbc, GithubReader github, GeminiTransport transport,
                                     AgentProperties limits, Pricing pricing, CredentialProperties credentials,
+                                    RepositorySnapshotManager snapshots,
                                     Environment environment) {
         var redactor = new Redactor(credentials.githubReadToken(), credentials.geminiApiKey());
         var bots = Binder.get(environment).bind("triage.bot-logins", Bindable.listOf(String.class)).orElse(List.of());
         return new GeminiProcessor(queue, jdbc, github, new AgentLoop(transport, github, redactor),
-                limits, pricing, redactor, bots);
+                limits, pricing, redactor, bots,snapshots,
+                Binder.get(environment).bind("triage.agent.exclusive-label-groups",Bindable.listOf(String.class))
+                        .orElse(List.of()).stream().map(group -> java.util.Arrays.stream(group.split(","))
+                                .map(String::strip).toList()).toList());
     }
 }

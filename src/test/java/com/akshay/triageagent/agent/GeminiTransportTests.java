@@ -46,7 +46,7 @@ class GeminiTransportTests {
         return new RunContext(UUID.randomUUID(),owner,limits(6,10,Duration.ofMillis(duration),30000,16384),PRICE,journal);
     }
 
-    private TriageResult invoke(RunContext context) {
+    private ValidatedResult invoke(RunContext context) {
         return new AgentLoop(transport,mock(GithubReader.class),REDACT).execute(context,prompts());
     }
 

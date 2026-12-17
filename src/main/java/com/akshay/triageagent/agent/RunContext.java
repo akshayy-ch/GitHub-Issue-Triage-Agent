@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import com.akshay.triageagent.config.AgentProperties;
+import com.akshay.triageagent.snapshot.RepositorySnapshotManager;
 import com.akshay.triageagent.queue.JobContext;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -22,13 +23,23 @@ public final class RunContext {
     final RunJournal journal;
     final Set<String> issueUrls = new HashSet<>();
     final Set<Integer> evidence = new HashSet<>();
+    final java.util.List<SearchCode.Snippet> snippets = new java.util.ArrayList<>();
+    final RepositorySnapshotManager.Handle snapshot;
+    final String repository;
+    boolean canCollect() { return steps<limits.maxToolCalls() && availableBytes()>=64 && !lastSlot(); }
     private final long started = System.nanoTime();
     private int turns, steps, input, output, resultBytes;
     private long observedInput, observedOutput;
     private BigDecimal spent = BigDecimal.ZERO;
-    private String termination;
 
     public RunContext(UUID runId, JobContext job, AgentProperties limits, Pricing pricing, RunJournal journal) {
+        this(runId,job,limits,pricing,journal,null,null);
+    }
+
+    public RunContext(UUID runId,JobContext job,AgentProperties limits,Pricing pricing,RunJournal journal,
+                      RepositorySnapshotManager.Handle snapshot,String repository) {
+        this.snapshot=snapshot;
+        this.repository=repository;
         this.runId = runId;
         this.job = job;
         this.limits = limits;
@@ -46,13 +57,7 @@ public final class RunContext {
     }
 
     RunLimit stop(RunLimit.Reason reason) {
-        termination = reason.name();
         return new RunLimit(reason);
-    }
-
-    public void completed() {
-        check();
-        termination = "COMPLETED";
     }
 
     int reserveTool() {
@@ -72,6 +77,17 @@ public final class RunContext {
     }
 
     boolean lastSlot() { return turns + 1 == limits.maxModelTurns(); }
+
+    boolean canCollectAndAnswer(long request,long history) {
+        if (!canCollect() || request>limits.maxInputTokens()) return false;
+        long response=history+768+64;
+        long first=request+(request+3)/4+512;
+        long second=response+(response+3)/4+512;
+        int maxOutput=limits.maxOutputTokens()*2;
+        return input+first+second<=limits.maxInputTokens()
+                && spent.add(pricing.charge(first+maxOutput)).add(pricing.charge(second+maxOutput))
+                    .compareTo(limits.maxCostUsdPerRun())<=0;
+    }
 
     Reservation reserve(long serializedEstimate) {
         check();
@@ -124,9 +140,10 @@ public final class RunContext {
         boolean excess = in > r.input() || out > r.output() || exposure > r.input() + r.output()
                 || (usage != null && count(usage.candidates()) > limits.maxOutputTokens());
         journal.reconcile(r, new Observation(state, usage, version, status, millis, charge));
-        check();
+        job.check();
         if (response != null && (!known || excess || version == null || !(version.equals(pricing.model())
-                || version.equals("models/" + pricing.model())))) throw stop(BUDGET);
+                || version.equals("models/" + pricing.model())))) throw new RunLimit(BUDGET, true);
+        check();
     }
 
     private static boolean positive(Integer value) { return value != null && value > 0; }

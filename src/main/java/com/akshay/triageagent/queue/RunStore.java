@@ -22,14 +22,18 @@ final class RunStore implements RunJournal {
     }
 
     UUID start(Issue issue, Prompts prompts, String version) {
+        return start(issue,prompts,version,null);
+    }
+
+    UUID start(Issue issue,Prompts prompts,String version,String sha) {
         if (JobQueue.BOOT_VERSION == null || JobQueue.AI_VERSION == null) throw new FatalException();
         return jobs.guarded(job, () -> {
             jdbc.update("""
                 INSERT INTO triage_runs(id,job_id,lease_version,issue_number,issue_title,issue_body,model_name,
-                    prompt_version,spring_boot_version,spring_ai_version,started_at,snapshot_json,replay_hash)
-                VALUES (?,?,?,?,?,?,?,?,?,?,clock_timestamp(),?::jsonb,?)
+                    prompt_version,spring_boot_version,spring_ai_version,started_at,snapshot_json,replay_hash,commit_sha)
+                VALUES (?,?,?,?,?,?,?,?,?,?,clock_timestamp(),?::jsonb,?,?)
                 """, id, job.jobId(), job.leaseVersion(), issue.number(), issue.title(), issue.body(), pricing.model(),
-                    version, JobQueue.BOOT_VERSION, JobQueue.AI_VERSION, Json.encode(issue), prompts.replayHash());
+                    version, JobQueue.BOOT_VERSION, JobQueue.AI_VERSION, Json.encode(issue), prompts.replayHash(),sha);
             return id;
         });
     }
@@ -74,27 +78,18 @@ final class RunStore implements RunJournal {
             lockRun();
             return jdbc.update("""
                 INSERT INTO tool_invocations(run_id,step_index,tool_name,arguments_json,result_json,duration_ms,
-                    success,error_message) VALUES (?,?,'findSimilarIssues',?::jsonb,?::jsonb,?,?,?)
-                """, id, t.step(), t.arguments(), t.result(), t.millis(), t.success(), t.error());
+                    success,error_message) VALUES (?,?,?,?::jsonb,?::jsonb,?,?,?)
+                """, id, t.step(), t.name(), t.arguments(), t.result(), t.millis(), t.success(), t.error());
         });
     }
 
-    void stage(RunContext run, String hash, TriageResult result) {
-        jobs.finalizeAgent(job, null, () -> {
+    void stage(RunContext run,String hash,ValidatedResult result) {
+        jobs.finalizeAgent(job,null,() -> {
+            ProposalStager.lockIssue(jdbc,job);
+            jobs.verify(job);
             lockRun();
-            run.check();
-            jdbc.update("""
-                INSERT INTO proposed_actions(run_id,job_id,proposed_labels,duplicate_issue_number,triage_summary,
-                    rationale,evidence_json,draft_comment,confidence,needs_human_triage,issue_snapshot_hash)
-                VALUES (?,?,ARRAY(SELECT jsonb_array_elements_text(?::jsonb)),?,?,?,?::jsonb,?,?,?,?)
-                """, id, job.jobId(), Json.encode(result.labels()), result.duplicateOfIssue(), result.summary(),
-                    result.rationale(), Json.encode(result.evidence()), result.draftComment(), result.confidence().name(),
-                    result.needsHumanTriage(), hash);
-            if (jdbc.update("""
-                UPDATE triage_runs SET status='AWAITING_APPROVAL', termination_reason='COMPLETED',
-                    latency_ms=?,completed_at=clock_timestamp() WHERE id=? AND status='RUNNING'
-                """, run.elapsed(), id) != 1) throw new LostLeaseException();
-            run.completed();
+            jobs.verify(job);
+            ProposalStager.stage(jdbc,jobs,run,hash,result);
         });
     }
 }

@@ -1,6 +1,7 @@
 package com.akshay.triageagent.queue;
 
 import java.util.List;
+import com.akshay.triageagent.snapshot.RepositorySnapshotManager;
 import java.util.function.Supplier;
 
 import com.akshay.triageagent.agent.*;
@@ -11,7 +12,9 @@ import org.slf4j.MDC;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 record GeminiProcessor(JobQueue jobs, JdbcTemplate jdbc, GithubReader reader, AgentLoop loop,
-                       AgentProperties limits, Pricing pricing, Redactor redactor, List<String> bots)
+                       AgentProperties limits, Pricing pricing, Redactor redactor, List<String> bots,
+                       RepositorySnapshotManager snapshots,
+                       List<List<String>> groups)
         implements TriageProcessor {
 
     @Override public Runnable process(JobContext job) {
@@ -32,14 +35,27 @@ record GeminiProcessor(JobQueue jobs, JdbcTemplate jdbc, GithubReader reader, Ag
         if (reason != null) return skip(job, reason);
         var labels = read(job, "LABEL_PROTOCOL", reader::listLabels);
         job.check();
-        var prompts = Prompts.build(issue, labels, redactor, limits, pricing);
-        var store = new RunStore(jdbc, jobs, job, pricing);
-        var id = store.start(issue, prompts, limits.promptVersion());
-        MDC.put("runId", id.toString());
-        var context = new RunContext(id, job, limits, pricing, store);
-        var result = loop.execute(context, prompts);
-        String hash = SnapshotHash.review(issue);
-        return () -> store.stage(context, hash, result);
+        try (var handle=snapshots==null ? null : snapshots.acquire()) {
+            String sha=handle==null ? null : handle.sha();
+            var prompts=Prompts.build(issue,labels,redactor,limits,pricing,sha,groups,reader.repository());
+            var store=new RunStore(jdbc,jobs,job,pricing);
+            var id=store.start(issue,prompts,limits.promptVersion(),sha);
+            MDC.put("runId",id.toString());
+            var context=new RunContext(id,job,limits,pricing,store,handle,reader.repository());
+            var result=answer(context,prompts);
+            String hash=SnapshotHash.review(issue);
+            return () -> store.stage(context,hash,result);
+        }
+    }
+
+    private ValidatedResult answer(RunContext context,Prompts prompts) {
+        try {
+            return loop.execute(context,prompts,groups);
+        } catch (RunLimit exhausted) {
+            context.job.check();
+            if (exhausted.integrityFailure()) throw exhausted;
+            return ValidatedResult.human(exhausted.reason());
+        }
     }
 
     private <T> T read(JobContext job, String category, Supplier<T> request) {

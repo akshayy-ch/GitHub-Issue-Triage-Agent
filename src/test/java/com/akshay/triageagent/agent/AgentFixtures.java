@@ -29,7 +29,7 @@ public final class AgentFixtures {
     public static final String ARGS = "{\"keywords\":\"three synthetic keywords\",\"includeClosed\":false}";
 
     public static AgentProperties limits(int turns, int tools, Duration time, int input, int bytes) {
-        return new AgentProperties(turns, tools, time, input, new BigDecimal("0.25"), "v1", 2048, bytes,
+        return new AgentProperties(turns, tools, time, input, new BigDecimal("0.25"), "v2", 2048, bytes,
                 Math.min(bytes, 4096), new BigDecimal("0.2"), Set.of(AgentProperties.Maintainer.values()));
     }
 

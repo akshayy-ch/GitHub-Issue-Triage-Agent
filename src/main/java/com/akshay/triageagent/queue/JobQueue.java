@@ -90,7 +90,7 @@ public final class JobQueue {
             WHERE id=? AND lease_version=? AND status='PROCESSING' AND locked_until > clock_timestamp()
             """;
 
-    private void verify(JobContext job) {
+    void verify(JobContext job) {
         job.check();
         if (jdbc.queryForList("SELECT id FROM triage_jobs " + LIVE,
                 UUID.class, job.jobId(), job.leaseVersion()).isEmpty()) {

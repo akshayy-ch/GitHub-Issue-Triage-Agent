@@ -33,6 +33,13 @@ class AgentTests {
         return new RunContext(UUID.randomUUID(), job, limits, PRICE, journal);
     }
 
+    private ValidatedResult validate(String raw,Set<String> labels,Set<Integer> hits,Set<String> urls,Redactor redact) {
+        RunContext ctx=run(LIMITS);
+        ctx.evidence.addAll(hits);
+        ctx.issueUrls.addAll(urls);
+        return new OutputValidator(ctx,"org/project",redact).validate(TriageResult.parse(raw),labels,List.of());
+    }
+
     @Test void redactionAcrossBoundaries() {
         String secret = "AQ.synthetic_12-3";
         assertThat(REDACT.clean("(" + secret + "),\nfixture-private! Bearer demo; AIzademo"))
@@ -40,8 +47,8 @@ class AgentTests {
         assertThat(REDACT.clean("AQxplain")).isEqualTo("AQxplain");
         var data = issue(secret, secret, "open", person, "NONE");
         assertThat(Prompts.build(data,List.of(),REDACT,LIMITS,PRICE).user()).doesNotContain(secret);
-        assertThat(TriageResult.parse(RESULT.replace("Evidence",secret),Set.of("bug"),Set.of(),Set.of(),REDACT)
-                .rationale()).isEqualTo("[redacted]");
+        assertThat(validate(RESULT.replace("Evidence",secret),Set.of("bug"),Set.of(),Set.of(),REDACT)
+                .rationale()).isEqualTo("REDACTED");
         when(github.searchIssues(anyString(),anyBoolean())).thenReturn(new Search(List.of(
                 new Hit(2,2,secret,"open","url",secret,Instant.EPOCH)),false));
         var call = request(SimilarIssues.NAME,ARGS.replace("synthetic",secret)).getToolCalls().getFirst();
@@ -57,7 +64,7 @@ class AgentTests {
         var visible = List.of("a&b","quote\"","\u03bb");
         assertThat(prompt.user()).contains(Json.encode(visible)).doesNotContain("priority","AQ.synthetic","fixture-private");
         assertThat(prompt.allowed()).containsExactlyInAnyOrderElementsOf(visible);
-        assertThat(TriageResult.parse(RESULT.replace("[\"bug\"]",Json.encode(visible)),prompt.allowed(),
+        assertThat(validate(RESULT.replace("[\"bug\"]",Json.encode(visible)),prompt.allowed(),
                 Set.of(),Set.of(),REDACT).labels()).isEqualTo(visible);
     }
 
@@ -77,11 +84,11 @@ class AgentTests {
     @Test void proseRequiresReturnedRepository() {
         String url = "https://github.com/org/project/issues/2";
         for (String ref : List.of("#2","ORG/project#2",url)) {
-            TriageResult.parse(RESULT.replace("Evidence",ref),Set.of("bug"),Set.of(2),Set.of(url),REDACT);
+            validate(RESULT.replace("Evidence",ref),Set.of("bug"),Set.of(2),Set.of(url),REDACT);
         }
         for (String ref : List.of("other/project#2",url.replace("org","other"),url.replace("project","other"),
                 url.replace("github.com","other.example"),"#1","#3")) {
-            assertThatThrownBy(() -> TriageResult.parse(RESULT.replace("Evidence",ref),Set.of("bug"),
+            assertThatThrownBy(() -> validate(RESULT.replace("Evidence",ref),Set.of("bug"),
                     Set.of(2),Set.of(url),REDACT)).isInstanceOf(ModelOutputException.class);
         }
     }
@@ -230,7 +237,7 @@ class AgentTests {
             assertThat(p.getInstructions().get(2)).isSameAs(original);
             var tool = (ToolResponseMessage)p.getInstructions().getLast();
             assertThat(tool.getResponses().getFirst().responseData()).contains("&lt;fake&gt;").doesNotContain("ghp_secret");
-            return response(new AssistantMessage(RESULT.replace("null","2")), 30);
+            return response(new AssistantMessage(RESULT.replace("null","2").replace("LOW","HIGH")), 30);
         };
         assertThat(loop(stub,github).execute(context,prompts()).duplicateOfIssue()).isEqualTo(2);
         assertThat(context.evidence).containsExactlyInAnyOrder(2,3,4,5,6);
@@ -262,13 +269,20 @@ class AgentTests {
     }
 
     @Test void outputValidation() {
-        for (String bad : List.of("null","{}","bad", RESULT+"{}", RESULT.replace("null","2"),
-                RESULT.replace("bug","other"),RESULT.replace("LOW","UNKNOWN"),RESULT.replace("true","1"),
-                RESULT.replace("Issue","Issue #77"),RESULT.replace("Issue","a".repeat(2000)),
+        for (String unsafe : List.of(RESULT.replace("bug","other"),RESULT.replace("null","2"),
                 RESULT.replace("[]","[{\"type\":\"CODE\",\"ref\":\"2\",\"lineStart\":1,\"lineEnd\":2}]"),
-                RESULT.replace("[]","[{\"type\":\"ISSUE\",\"ref\":\"2\",\"lineStart\":null,\"lineEnd\":null}]"),
+                RESULT.replace("[]","[{\"type\":\"ISSUE\",\"ref\":\"2\",\"lineStart\":null,\"lineEnd\":null}]"))) {
+            var corrected=validate(unsafe,Set.of("bug"),Set.of(),Set.of(),REDACT);
+            assertThat(corrected.notes()).isNotEmpty();
+            assertThat(corrected.evidence()).isEmpty();
+            assertThat(corrected.labels()).doesNotContain("other");
+            assertThat(corrected.duplicateOfIssue()).isNull();
+        }
+        for (String bad : List.of("null","{}","bad", RESULT+"{}",
+                RESULT.replace("LOW","UNKNOWN"),RESULT.replace("true","1"),
+                RESULT.replace("Issue","Issue #77"),RESULT.replace("Issue","a".repeat(2000)),
                 RESULT.replace("\"summary\":","\"summary\":\"wrong\",\"summary\":"))) {
-            assertThatThrownBy(() -> TriageResult.parse(bad,Set.of("bug"),Set.of(),Set.of(),REDACT))
+            assertThatThrownBy(() -> validate(bad,Set.of("bug"),Set.of(),Set.of(),REDACT))
                     .isInstanceOf(ModelOutputException.class);
         }
     }
@@ -282,9 +296,13 @@ class AgentTests {
         };
         assertThatThrownBy(() -> loop(stubborn,github).execute(run(LIMITS),
                 new Prompts("system","fixture","hash",Set.of())))
-                .isInstanceOfSatisfying(RunLimit.class, e -> assertThat(e.reason()).isEqualTo("TURN_CAP"));
-        assertThat(calls.get()).isEqualTo(6);
-        verify(github,times(5)).searchIssues(anyString(),anyBoolean());
+                .isInstanceOf(ModelOutputException.class);
+        assertThat(calls.get()).isEqualTo(2);
+        var hard=run(LIMITS);
+        for (int i=0;i<6;i++) hard.reserve(1);
+        assertThatThrownBy(() -> hard.reserve(1)).isInstanceOfSatisfying(RunLimit.class,
+                e -> assertThat(e.reason()).isEqualTo("TURN_CAP"));
+        verify(github,times(1)).searchIssues(anyString(),anyBoolean());
         var ctx = run(LIMITS);
         for(int i=1;i<=10;i++) assertThat(ctx.reserveTool()).isEqualTo(i);
         assertThatThrownBy(ctx::reserveTool).isInstanceOf(RunLimit.class);
@@ -325,7 +343,7 @@ class AgentTests {
     @Test void shortRemainingWindowPreventsSearch() {
         var ctx = run(limits(6,10,Duration.ofSeconds(10),30000,4096));
         assertThatThrownBy(() -> loop(twoTurns(new AtomicInteger()),github).execute(ctx,prompts()))
-                .isInstanceOfSatisfying(RunLimit.class, e -> assertThat(e.reason()).isEqualTo("DEADLINE"));
+                .isInstanceOf(ModelOutputException.class);
         verifyNoInteractions(github);
     }
 

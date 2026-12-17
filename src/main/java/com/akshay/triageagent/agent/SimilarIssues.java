@@ -85,7 +85,7 @@ final class SimilarIssues implements ToolCallback {
         }
         run.check();
         run.addBytes(result);
-        run.journal.tool(new RunJournal.Tool(step,
+        run.journal.tool(new RunJournal.Tool(step,NAME,
                 Json.encode(Map.of("keywords", keywords, "includeClosed", closed)), result,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), error == null, error));
         run.check();

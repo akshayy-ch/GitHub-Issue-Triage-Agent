@@ -60,7 +60,7 @@ class ConfigurationBindingTests {
             assertThat(agent.runDeadline()).isEqualTo(Duration.ofSeconds(60));
             assertThat(agent.maxInputTokens()).isEqualTo(30_000);
             assertThat(agent.maxCostUsdPerRun()).isEqualByComparingTo("0.25");
-            assertThat(agent.promptVersion()).isEqualTo("v1");
+            assertThat(agent.promptVersion()).isEqualTo("v2");
 
             var queue = context.getBean(QueueProperties.class);
             assertThat(queue.maxAttempts()).isEqualTo(4);

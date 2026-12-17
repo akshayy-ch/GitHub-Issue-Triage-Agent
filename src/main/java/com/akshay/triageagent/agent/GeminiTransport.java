@@ -139,8 +139,9 @@ public final class GeminiTransport implements AutoCloseable {
         }
 
         RuntimeException failure() {
+            run.job.check();
+            if (over) return new RunLimit(RunLimit.Reason.BUDGET,true);
             run.check();
-            if (over) return run.stop(RunLimit.Reason.BUDGET);
             if (status == null || status >= 500 || status == 408) return new RetryableException();
             if (status == 429) {
                 var now = Instant.now();
@@ -179,7 +180,7 @@ public final class GeminiTransport implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     throw invocation.failure();
                 }
-                run.check();
+                run.job.check();
                 if (!invocation.sent.get() || invocation.status == null || invocation.status != 200) {
                     throw invocation.failure();
                 }

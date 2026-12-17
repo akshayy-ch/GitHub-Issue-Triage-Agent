@@ -15,6 +15,23 @@ public final class GithubReader {
         this.http = http;
     }
 
+    public String repository() { return http.repo; }
+
+    public String defaultRevision() {
+        String base="/repos/"+http.repo;
+        var metadata=http.get(base);
+        if (!http.repo.equalsIgnoreCase(text(metadata,"full_name"))) throw new MalformedResponse();
+        String branch=text(metadata,"default_branch");
+        if (branch.length()>255 || !branch.matches("[a-zA-Z0-9._/-]+") || branch.contains("..")
+                || branch.startsWith("/") || branch.endsWith("/") || branch.contains("//")
+                || java.util.Arrays.asList(branch.split("/")).contains(".")) throw new MalformedResponse();
+        var head=http.get(base+"/branches/{branch}",branch);
+        if (!branch.equals(text(head,"name"))) throw new MalformedResponse();
+        String sha=text(head.path("commit"),"sha");
+        if (!sha.matches("[a-fA-F0-9]{40}")) throw new MalformedResponse();
+        return sha.toLowerCase(java.util.Locale.ROOT);
+    }
+
     public Issue getIssue(int number) {
         var node = http.get(http.issue(number));
         if (issueNumber(node) != number || node.has("pull_request")) throw new MalformedResponse();

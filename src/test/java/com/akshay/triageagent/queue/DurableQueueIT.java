@@ -115,7 +115,7 @@ class DurableQueueIT {
     }
 
     private GeminiProcessor agent(GithubReader reader, ChatModel model) {
-        return new GeminiProcessor(jobs, jdbc, reader, loop(model,reader), LIMITS, PRICE, REDACT, List.of());
+        return new GeminiProcessor(jobs, jdbc, reader, loop(model,reader), LIMITS, PRICE, REDACT, List.of(),null,List.of());
     }
 
     @ParameterizedTest
@@ -150,6 +150,191 @@ class DurableQueueIT {
         verify(reader,never()).listLabels();
     }
 
+    private Runnable completion(JobContext job,AtomicInteger calls,String answer) {
+        var reader=mock(GithubReader.class);
+        when(reader.getIssue(job.issueNumber())).thenReturn(open());
+        when(reader.listLabels()).thenReturn(List.of(LABEL));
+        return agent(reader,p->{
+            calls.incrementAndGet();
+            return response(new AssistantMessage(answer),12);
+        }).process(job);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"concurrent","olderLast","approved","executed","rejected","tie","receipt","rollback"})
+    void issueSerialization(String scenario) throws Exception {
+        seed(1);
+        JobContext first=claim();
+        seed(1);
+        JobContext second=claim();
+        jdbc.update("UPDATE triage_jobs SET issue_updated_at='2026-01-01'::timestamptz");
+        jdbc.update("UPDATE webhook_deliveries SET received_at='2026-01-01'::timestamptz");
+        if (scenario.equals("tie")) {
+            UUID higher=jdbc.queryForObject("SELECT id FROM triage_jobs ORDER BY id DESC LIMIT 1",UUID.class);
+            if (higher.equals(first.jobId())) {
+                var tmp=second;
+                second=first;
+                first=tmp;
+            }
+        } else if (scenario.equals("receipt")) {
+            jdbc.update("UPDATE webhook_deliveries SET received_at='2026-01-02' WHERE id=?",second.deliveryId());
+        } else {
+            jdbc.update("UPDATE triage_jobs SET issue_updated_at='2026-01-02' WHERE id=?",second.jobId());
+        }
+        var calls=new AtomicInteger();
+        Runnable older=completion(first,calls,RESULT);
+        Runnable newer=completion(second,calls,RESULT);
+        String expected="SUPERSEDED";
+        String winner="PENDING_APPROVAL";
+        switch (scenario) {
+            case "concurrent" -> {
+                try (var pool=Executors.newFixedThreadPool(2)) {
+                    var start=new CyclicBarrier(2);
+                    var a=pool.submit(()->{start.await(5,SECONDS);older.run();return true;});
+                    var b=pool.submit(()->{start.await(5,SECONDS);newer.run();return true;});
+                    assertThat(a.get(10,SECONDS) && b.get(10,SECONDS)).isTrue();
+                }
+            }
+            case "approved","rollback" -> {
+                older.run();
+                if (scenario.equals("approved")) {
+                    expected="APPROVED";
+                    jdbc.update("UPDATE proposed_actions SET approval_status='APPROVED',approved_manifest_hash=repeat('b',64)");
+                } else {
+                    jdbc.execute("ALTER TABLE triage_jobs ADD CONSTRAINT reject_m6 CHECK (status<>'SUCCEEDED') NOT VALID");
+                    try {
+                        assertThatThrownBy(newer::run).isInstanceOf(DataIntegrityViolationException.class);
+                        assertThat(jdbc.queryForObject("SELECT approval_status FROM proposed_actions",String.class))
+                                .isEqualTo("PENDING_APPROVAL");
+                    } finally { jdbc.execute("ALTER TABLE triage_jobs DROP CONSTRAINT reject_m6"); }
+                }
+                newer.run();
+            }
+            default -> {
+                newer.run();
+                if (scenario.equals("executed") || scenario.equals("rejected")) {
+                    winner=scenario.toUpperCase(java.util.Locale.ROOT);
+                    jdbc.update("UPDATE proposed_actions SET approval_status=?",winner);
+                }
+                older.run();
+            }
+        }
+        assertThat(jdbc.queryForObject("SELECT approval_status FROM proposed_actions WHERE job_id=?",String.class,
+                first.jobId())).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("SELECT approval_status FROM proposed_actions WHERE job_id=?",String.class,
+                second.jobId())).isEqualTo(winner);
+        assertThat(count("triage_jobs","SUCCEEDED")).isEqualTo(2);
+        // Re-enter after lost acknowledgement. The terminal lease prevents any second mutation.
+        assertThatThrownBy(newer::run).isInstanceOf(LostLeaseException.class);
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isEqualTo(2);
+    }
+
+    @Test void fallbackAndDeadlineAreFenced() {
+        seed(1);
+        var calls=new AtomicInteger();
+        var finish=completion(claim(),calls,"malformed");
+        assertThat(calls.get()).isEqualTo(2);
+        finish.run();
+        status("SUCCEEDED");
+        assertThat(jdbc.queryForObject("""
+            SELECT r.status='NEEDS_HUMAN' AND termination_reason='REPAIR_FALLBACK'
+               AND approval_status='PENDING_APPROVAL' AND cardinality(proposed_labels)=0
+               AND p.needs_human_triage AND jsonb_array_length(validation_notes)>0
+            FROM proposed_actions p JOIN triage_runs r ON r.id=p.run_id
+            """,Boolean.class)).isTrue();
+        seed(1);
+        var job=claim();
+        var lost=completion(job,calls,"invalid");
+        job.cancellation().cancel();
+        assertThatThrownBy(lost::run).isInstanceOf(LostLeaseException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isOne();
+    }
+
+    @ParameterizedTest @ValueSource(strings={"deadline","budget","accounting","injection","repairBudget"})
+    void terminalPolicy(String reason) {
+        seed(1);
+        var job=claim();
+        var reader=mock(GithubReader.class);
+        when(reader.getIssue(1)).thenReturn(open());
+        when(reader.listLabels()).thenReturn(List.of(LABEL));
+        var calls=new AtomicInteger();
+        var limits=limits(6,10,java.time.Duration.ofMillis(reason.equals("deadline")?100:60000),
+                switch (reason) { case "budget" -> 1000; case "repairBudget" -> 5000; default -> 30000; },16384);
+        var processor=new GeminiProcessor(jobs,jdbc,reader,loop(p->{
+            calls.incrementAndGet();
+            if (reason.equals("deadline")) {
+                try { Thread.sleep(150); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            String text=switch (reason) {
+                case "injection" -> RESULT.replace("bug","approved-release").replace("Please clarify.",
+                    "![beacon](https://evil.example) @everyone ghp_example #999 src/Fake.java:2");
+                case "repairBudget" -> "{}";
+                default -> RESULT;
+            };
+            return response(new AssistantMessage(text),reason.equals("accounting")?-1:12);
+        },reader),limits,PRICE,REDACT,List.of(),null,List.of());
+        if (reason.equals("accounting")) {
+            assertThatThrownBy(()->processor.process(job)).isInstanceOfSatisfying(RunLimit.class,
+                    e->assertThat(e.integrityFailure()).isTrue());
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isZero();
+            return;
+        }
+        processor.process(job).run();
+        status("SUCCEEDED");
+        var row=jdbc.queryForMap("""
+                SELECT termination_reason,validation_notes::text AS notes,cardinality(proposed_labels) AS labels,
+                    draft_comment FROM triage_runs r JOIN proposed_actions p ON p.run_id=r.id
+                """);
+        assertThat(row).containsEntry("labels",0).containsEntry("draft_comment","");
+        if (reason.equals("injection")) {
+            assertThat(row.get("notes").toString()).contains("UNKNOWN_OR_AMBIGUOUS")
+                    .doesNotContain("ghp_example","@everyone","evil.example","approved-release");
+        } else {
+            assertThat(row.get("termination_reason")).isEqualTo("REPAIR_FALLBACK");
+            assertThat(row.get("notes").toString()).contains(reason.equals("deadline")?"DEADLINE":"BUDGET");
+        }
+        if (reason.equals("budget")) assertThat(calls.get()).isZero();
+        if (reason.equals("repairBudget")) assertThat(calls.get()).isOne();
+    }
+
+    @Test void independentIssuesStageWithoutConflict() {
+        seed(2);
+        for (int i=0;i<2;i++) {
+            var job=claim();
+            var store=new RunStore(jdbc,jobs,job,PRICE);
+            var issue=open();
+            var source=new Issue(issue.id(),job.issueNumber(),issue.title(),issue.body(),issue.state(),
+                    issue.updatedAt(),issue.author(),issue.authorAssociation(),issue.labels(),issue.url());
+            var id=store.start(source,prompts(),"v2");
+            store.stage(new RunContext(id,job,LIMITS,PRICE,store),SnapshotHash.review(source),ValidatedResult.human("FIXTURE"));
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions WHERE approval_status='PENDING_APPROVAL'",
+                Integer.class)).isEqualTo(2);
+    }
+
+    @Test void delayedIssueLockCannotExtendLease() throws Exception {
+        seed(1);
+        var job=claim();
+        var stage=completion(job,new AtomicInteger(),RESULT);
+        try (var connection=jdbc.getDataSource().getConnection();
+             var pool=Executors.newSingleThreadExecutor()) {
+            connection.setAutoCommit(false);
+            connection.createStatement().execute("SELECT pg_advisory_xact_lock(hashtextextended('triage-proposal:v1:fixture/test:1',0))");
+            jdbc.update("UPDATE triage_jobs SET locked_until=clock_timestamp()+interval '900 milliseconds'");
+            var blocked=pool.submit(stage);
+            long until=System.nanoTime()+SECONDS.toNanos(2);
+            while (System.nanoTime()<until && !jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted)",Boolean.class))
+                Thread.sleep(10);
+            assertThat(blocked.isDone()).isFalse();
+            while (jdbc.queryForObject("SELECT locked_until>clock_timestamp() FROM triage_jobs",Boolean.class)) Thread.sleep(10);
+            connection.rollback();
+            assertThatThrownBy(()->blocked.get(5,SECONDS)).hasCauseInstanceOf(LostLeaseException.class);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions",Integer.class)).isZero();
+        }
+    }
+
     @Test void stagesWithUsageAndEvidence() {
         seed(1);
         var reader=mock(GithubReader.class);
@@ -172,7 +357,7 @@ class DurableQueueIT {
         finish.run();
         status("SUCCEEDED");
         assertThat(jdbc.queryForObject("""
-                SELECT r.status='AWAITING_APPROVAL' AND r.termination_reason='COMPLETED'
+                SELECT r.status='NEEDS_HUMAN' AND r.termination_reason='COMPLETED'
                  AND r.model_name='gemini-3.5-flash-lite' AND spring_ai_version='2.1.0'
                  AND spring_boot_version='4.2.0' AND r.issue_body='body' AND r.tokens_in=24 AND r.tokens_out=10
                  AND r.latency_ms>=0 AND r.snapshot_json->>'title'='A title' AND length(r.replay_hash)=64
@@ -201,7 +386,7 @@ class DurableQueueIT {
         var store=new RunStore(jdbc,jobs,second,PRICE);
         store.start(open(),prompts(),"v1");
         expire();
-        assertThatThrownBy(() -> store.tool(new RunJournal.Tool(1,"{}","{}",2,true,null)))
+        assertThatThrownBy(() -> store.tool(new RunJournal.Tool(1,"findSimilarIssues","{}","{}",2,true,null)))
                 .isInstanceOf(LostLeaseException.class);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM tool_invocations",Integer.class)).isZero();
     }
@@ -255,8 +440,11 @@ class DurableQueueIT {
     }
 
     @Test void explicitWorkerBootsWithNoWorkAndNoProviderRequest() {
-        try (var worker = PostgresFixture.application(POSTGRES,url,RuntimeRole.WORKER,PASSWORD,null,
-                java.util.Map.of("GEMINI_API_KEY","synthetic-key"))
+        var application = PostgresFixture.application(POSTGRES,url,RuntimeRole.WORKER,PASSWORD,null,
+                java.util.Map.of("GEMINI_API_KEY","synthetic-key"));
+        application.addInitializers(ctx -> ctx.addBeanFactoryPostProcessor(factory ->
+                factory.registerSingleton("snapshots",mock(com.akshay.triageagent.snapshot.RepositorySnapshotManager.class))));
+        try (var worker = application
                 .run("--triage.worker.enabled=true","--triage.worker.processor=gemini",
                         "--triage.pricing.model=gemini-3.5-flash-lite","--triage.pricing.version=fixture",
                         "--triage.pricing.categories=ALL_TOKENS_UPPER_BOUND_V1","--triage.pricing.synthetic-only=true",

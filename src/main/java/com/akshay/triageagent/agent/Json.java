@@ -24,7 +24,7 @@ public final class Json {
         return value.getBytes(StandardCharsets.UTF_8).length;
     }
 
-    static JsonNode parse(String value, int limit) {
+    public static JsonNode parse(String value, int limit) {
         if (value == null) throw new ModelOutputException(ModelOutputException.Reason.ANSWER_JSON);
         if (value.length() > limit || bytes(value) > limit)
             throw new ModelOutputException(ModelOutputException.Reason.ANSWER_SIZE);

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Proposal review</title>
+  <link rel="stylesheet" href="/review.css">
+</head>
+<body>
+<nav><a href="/approvals">Issue triage</a>
+  <form method="post" th:action="@{/logout}"><button>Sign out</button></form>
+</nav>
+<main>
+<h1>Proposal review</h1>
+<p th:text="|${proposal.repo} #${proposal.number} · ${proposal.status} · Revision ${proposal.revision}|"></p>
+<a th:href="@{/approvals/{id}/executions(id=${proposal.id})}">Execution status</a>
+<p th:if="${warning}" role="alert" th:text="${warning}"></p>
+<h2>Original issue</h2>
+<h3 th:text="${fields.issue_title}"></h3>
+<pre th:text="${fields.issue_body}"></pre>
+<section th:if="${state}">
+  <p th:if="${stale}" role="alert">Issue changed since triage. Check the current issue before confirming.</p>
+  <h2 th:text="|Current issue · ${state}|"></h2>
+  <h3 th:text="${title}"></h3>
+  <pre th:text="${body}"></pre>
+  <p th:text="|Current labels ${currentLabels}|"></p>
+</section>
+<h2>Triage</h2>
+<p th:text="${fields.triage_summary}"></p>
+<p th:text="${fields.rationale}"></p>
+<p th:text="|Confidence ${fields.confidence} · Needs human review ${fields.needs_human_triage}|"></p>
+<a th:if="${fields.duplicate_issue_number}" rel="noreferrer"
+   th:href="${'https://github.com/' + proposal.repo + '/issues/' + fields.duplicate_issue_number}"
+   th:text="|Possible duplicate #${fields.duplicate_issue_number}|"></a>
+<p th:text="|Stored labels ${storedLabels}|"></p>
+<pre th:text="${storedComment}"></pre>
+<h3>Validated evidence</h3>
+<code th:text="${proposal.sha}"></code>
+<pre th:text="${evidence}"></pre>
+<h3>Validation notes</h3>
+<pre th:text="${fields.validation_notes}"></pre>
+<h3>Run and tools</h3>
+<p th:text="|${fields.model_name} · ${fields.latency_ms} ms · Synthetic USD ${fields.estimated_cost_usd}|"></p>
+<p th:each="tool : ${tools}" th:text="|${tool.step_index} ${tool.tool_name} · Success ${tool.success} · ${tool.duration_ms} ms · Stored bytes ${tool.result_bytes}|"></p>
+<form th:if="${actions != null}" method="post"
+      th:action="@{/approvals/{id}/{op}(id=${proposal.id},op=${ticket == null ? 'save' : 'approve'})}">
+  <h2>Review actions</h2>
+  <input type="hidden" name="revision" th:value="${proposal.revision}">
+  <input th:if="${ticket != null}" type="hidden" name="ticket" th:value="${ticket}">
+  <fieldset><legend>Add labels (up to five)</legend>
+    <label th:each="label : ${labels}"><input type="checkbox" name="labels" th:value="${label}"
+      th:checked="${actions.labels.contains(label)}"><span th:text="${label}"></span></label>
+  </fieldset>
+  <label>Public comment (leave blank to omit)
+    <textarea rows="7" maxlength="2000" name="comment" th:text="${actions.comment}"></textarea>
+  </label>
+  <button th:if="${ticket == null}">Save edits</button>
+  <button th:formaction="@{/approvals/{id}/approve(id=${proposal.id})}"
+          th:text="${ticket == null ? 'Approve selected actions' : 'Confirm changed issue and approve'}"></button>
+</form>
+<form th:if="${proposal.status == 'PENDING_APPROVAL'}" method="post" th:action="@{/approvals/{id}/reject(id=${proposal.id})}">
+  <input type="hidden" name="revision" th:value="${proposal.revision}">
+  <label>Rejection reason <input name="reason" maxlength="500" required></label>
+  <button class="reject">Reject</button>
+</form>
+</main>
+</body>
+</html>

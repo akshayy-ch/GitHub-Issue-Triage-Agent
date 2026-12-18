@@ -35,7 +35,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class RuntimeRoleIsolationTests {
+public class RuntimeRoleIsolationTests {
 
     private static final String MARKER = "synthetic-secret-marker";
     private static final String ROLE = "triage.runtime.role";
@@ -72,7 +72,8 @@ class RuntimeRoleIsolationTests {
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
             assertThat(context.getBeansOfType(com.akshay.triageagent.agent.GeminiTransport.class)).isEmpty();
-            assertThat(context.getBeansOfType(ClientRegistrationRepository.class)).isEmpty();
+            assertThat(context.getBeansOfType(ClientRegistrationRepository.class))
+                .hasSize(context.getEnvironment().matchesProfiles("api") ? 1 : 0);
             assertThat(context.getBeansOfType(ReactiveClientRegistrationRepository.class)).isEmpty();
             assertThat(context.getBeansOfType(Flyway.class)).isEmpty();
 
@@ -288,10 +289,26 @@ class RuntimeRoleIsolationTests {
         assertRejected(env,"Alternate Google");
     }
 
+    @Test
+    void apiRequiresBothProcessBoundOAuthValues() {
+        assertRejected(apiEnvironment().withProperty(CREDENTIALS + "github-oauth-client-id", "other"),
+                "GITHUB_OAUTH_CLIENT_ID");
+        assertRejected(apiEnvironment().withProperty(CREDENTIALS + "github-oauth-client-secret", "other"),
+                "GITHUB_OAUTH_CLIENT_SECRET");
+        var missing = apiEnvironment().withProperty(CREDENTIALS + "github-oauth-client-id", "")
+                .withProperty(CREDENTIALS + "github-oauth-client-secret", "");
+        missing.getPropertySources().replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER, "GITHUB_READ_TOKEN", MARKER)));
+        assertRejected(missing, "GITHUB_OAUTH_CLIENT_ID");
+    }
+
     private static MockEnvironment apiEnvironment() {
         var env = environment().withProperty(ROLE, "api").withProperty(CREDENTIALS + "github-webhook-secret", MARKER);
         env.withProperty(CREDENTIALS + "github-read-token", MARKER);
+        env.withProperty(CREDENTIALS + "github-oauth-client-id", MARKER);
+        env.withProperty(CREDENTIALS + "github-oauth-client-secret", MARKER);
         env.getPropertySources().addLast(systemEnvironment(Map.of("GITHUB_WEBHOOK_SECRET", MARKER,
+                "GITHUB_OAUTH_CLIENT_ID", MARKER, "GITHUB_OAUTH_CLIENT_SECRET", MARKER,
                 "GITHUB_READ_TOKEN", MARKER)));
         return env;
     }
@@ -303,7 +320,7 @@ class RuntimeRoleIsolationTests {
                 .withProperty(DATABASE_PASSWORD, MARKER);
     }
 
-    static SpringApplication application(Map<String, Object> variables) {
+    public static SpringApplication application(Map<String, Object> variables) {
         var application = new SpringApplication(TriageAgentApplication.class);
         useTestProbe(application, budget -> SchemaRequirement.State.READY);
         var supplied = new HashMap<>(variables);
@@ -312,6 +329,10 @@ class RuntimeRoleIsolationTests {
         }
         if ("api".equals(supplied.get("TRIAGE_RUNTIME_ROLE"))) {
             supplied.putIfAbsent("GITHUB_WEBHOOK_SECRET", MARKER);
+            supplied.putIfAbsent("GITHUB_OAUTH_CLIENT_ID", "fixture-id");
+            supplied.putIfAbsent("GITHUB_OAUTH_CLIENT_SECRET", "fixture-secret");
+            supplied.putIfAbsent("TRIAGE_REVIEWERS", "42");
+            supplied.putIfAbsent("TRIAGE_REVIEW_ORIGIN", "https://review.example.org");
             // This isolated role fixture excludes datasource auto-configuration.
             application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
                     JdbcTemplate.class, () -> org.mockito.Mockito.mock(JdbcTemplate.class)));

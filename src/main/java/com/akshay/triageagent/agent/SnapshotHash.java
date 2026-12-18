@@ -9,6 +9,8 @@ import java.util.HexFormat;
 import com.akshay.triageagent.github.GithubResponses.*;
 
 public final class SnapshotHash {
+    public static final String CONTENT_VERSION = "triage.content.v1";
+
     private SnapshotHash() {}
 
     public static String review(Issue issue) {
@@ -17,10 +19,10 @@ public final class SnapshotHash {
     }
 
     public static String content(Issue issue) {
-        return digest("triage.content.v1", issue.title(), issue.body(), issue.state());
+        return digest(CONTENT_VERSION, issue.title(), issue.body(), issue.state());
     }
 
-    static String digest(String... fields) {
+    public static String digest(String... fields) {
         try {
             var sha = MessageDigest.getInstance("SHA-256");
             for (String field : fields) {

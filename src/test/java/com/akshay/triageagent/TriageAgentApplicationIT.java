@@ -1346,7 +1346,8 @@ class TriageAgentApplicationIT {
         assertThat(context.getBeansOfType(com.akshay.triageagent.queue.TriageProcessor.class)).isEmpty();
         assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
         assertThat(context.getBeansOfType(Client.class)).isEmpty();
-        assertThat(context.getBeansOfType(ClientRegistrationRepository.class)).isEmpty();
+        assertThat(context.getBeansOfType(ClientRegistrationRepository.class))
+                .hasSize(context.getEnvironment().matchesProfiles("api") ? 1 : 0);
         assertThat(context.getBeansOfType(ReactiveClientRegistrationRepository.class)).isEmpty();
     }
 

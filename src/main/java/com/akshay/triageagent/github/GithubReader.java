@@ -39,9 +39,13 @@ public final class GithubReader {
                 updated(node), author(node), text(node, "author_association"), labels(node.path("labels")), text(node, "html_url"));
     }
 
+    public List<Label> freshLabels() {
+        return http.pages("/repos/" + http.repo + "/labels").stream().map(GithubResponses::label).toList();
+    }
+
     public synchronized List<Label> listLabels() {
         if (!http.clock.instant().isBefore(expires)) {
-            cached = http.pages("/repos/" + http.repo + "/labels").stream().map(GithubResponses::label).toList();
+            cached = freshLabels();
             expires = http.clock.instant().plusSeconds(300);
         }
         return cached;

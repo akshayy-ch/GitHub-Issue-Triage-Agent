@@ -508,6 +508,19 @@ class DurableQueueIT {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"approve","reject","reject-reject","save","stage","rollback","stale"})
+    void approvalSerialization(String scenario) throws Exception {
+        orderedEvent(0,0);
+        completion(claim(),new AtomicInteger(),RESULT).run();
+        Runnable staging = null;
+        if (scenario.equals("stage")) {
+            orderedEvent(1,1);
+            staging = completion(claim(),new AtomicInteger(),RESULT);
+        }
+        com.akshay.triageagent.approval.ApprovalDatabaseChecks.exercise(api,jdbc,scenario,staging);
+    }
+
     private void orderedEvent(int revision,int receipt) {
         jdbc.update("""
                 WITH d AS (INSERT INTO webhook_deliveries(delivery_id,event_type,repo_full_name,issue_number,

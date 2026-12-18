@@ -39,6 +39,12 @@ public final class PostgresFixture {
         if (role != RuntimeRole.EXECUTOR) {
             variables.put("GITHUB_READ_TOKEN", "fixture-read");
         }
+        if (role == RuntimeRole.API) {
+            variables.putIfAbsent("GITHUB_OAUTH_CLIENT_ID", "fixture-id");
+            variables.putIfAbsent("GITHUB_OAUTH_CLIENT_SECRET", "fixture-secret");
+            variables.putIfAbsent("TRIAGE_REVIEWERS", "42");
+            variables.putIfAbsent("TRIAGE_REVIEW_ORIGIN", "https://review.example.org");
+        }
         if (webhookSecret != null) {
             variables.put("GITHUB_WEBHOOK_SECRET", webhookSecret);
         }

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Review access</title>
+  <link rel="stylesheet" href="/review.css">
+</head>
+<body>
+<nav><a href="/approvals">Issue triage</a>
+  <form method="post" th:action="@{/logout}"><button>Sign out</button></form>
+</nav>
+<main>
+<h1>Review access</h1>
+<p role="alert" th:text="${message}"></p>
+<a href="/oauth2/authorization/github">Sign in with GitHub</a>
+</main>
+</body>
+</html>

@@ -90,6 +90,14 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         ));
         if (role == RuntimeRole.API) {
             boundaries.putAll(Map.of(
+                    "server.servlet.session.cookie.http-only", true,
+                    "server.servlet.session.cookie.secure", true,
+                    "server.servlet.session.cookie.same-site", "lax",
+                    "server.servlet.session.timeout", "30m",
+                    "server.servlet.session.tracking-modes", "cookie",
+                    "server.forward-headers-strategy", "none"
+            ));
+            boundaries.putAll(Map.of(
                     "management.endpoints.web.base-path", "/actuator",
                     "management.endpoint.health.probes.enabled", true,
                     "management.endpoint.health.group.liveness.include", "livenessState",
@@ -149,6 +157,8 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
         }
         if (role == RuntimeRole.API) {
             RoleCredential.WEBHOOK.requireWebhookSecret(credentials, environment);
+            RoleCredential.OAUTH_ID.validateToken(credentials, environment);
+            RoleCredential.OAUTH_SECRET.validateToken(credentials, environment);
         }
         return credentials;
     }

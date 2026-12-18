@@ -1,0 +1,14 @@
+body { margin:auto; max-width:56rem; padding:1.5rem; font:1rem/1.55 system-ui; color:#142c3b; background:#f6f8fa; overflow-wrap:anywhere }
+nav { display:flex; align-items:center; justify-content:space-between }
+a { color:#14577a; font-weight:600 }
+main form, article, section, pre { padding:1rem; margin:1rem 0; border:1px solid #cad6dc; border-radius:.5rem; background:white }
+pre { white-space:pre-wrap }
+small, textarea { display:block }
+textarea { width:100%; box-sizing:border-box }
+fieldset { max-height:14rem; overflow:auto; border:1px solid #cad6dc }
+label { display:inline-block; margin:.5rem }
+label:has(textarea) { display:block }
+button, input, textarea { padding:.5rem; font:inherit }
+button { color:white; background:#125e58; border:0; border-radius:.25rem; cursor:pointer }
+.reject { background:#92263b }
+[role=alert] { background:#fff1bf; padding:1rem; border-left:4px solid #ad6100 }

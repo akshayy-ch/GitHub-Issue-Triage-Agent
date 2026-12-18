@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Execution status</title>
+  <link rel="stylesheet" href="/review.css">
+</head>
+<body>
+<nav><a href="/approvals">Issue triage</a>
+  <form method="post" th:action="@{/logout}"><button>Sign out</button></form>
+</nav>
+<main>
+<h1>Execution status</h1>
+<a th:href="@{/approvals/{id}(id=${proposal.id})}" th:text="${proposal.id}"></a>
+<p th:text="${proposal.status}"></p>
+<p th:if="${rows.isEmpty()}">No actions queued.</p>
+<article th:each="row : ${rows}" th:text="|${row.action_type} · ${row.status} · Attempts ${row.attempt_count} · ${row.updated_at}|"></article>
+</main>
+</body>
+</html>

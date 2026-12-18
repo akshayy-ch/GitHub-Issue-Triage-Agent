@@ -1,0 +1,198 @@
+package com.akshay.triageagent.approval;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import com.akshay.triageagent.agent.SnapshotHash;
+import com.akshay.triageagent.approval.Confirmations.Selection;
+import com.akshay.triageagent.approval.ReviewStore.Proposal;
+import com.akshay.triageagent.github.GithubResponses.Issue;
+import com.akshay.triageagent.github.GithubResponses.Label;
+import com.akshay.triageagent.queue.FatalException;
+import com.akshay.triageagent.queue.RateLimitedException;
+import com.akshay.triageagent.queue.RetryableException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.context.annotation.Profile;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import static com.akshay.triageagent.approval.ReviewPolicy.invalid;
+
+@Controller
+@Profile("api")
+final class ApprovalController {
+    private final Reviewers reviewers;
+    private final ReviewPolicy policy;
+    private final ReviewStore store;
+    private final Confirmations confirmations;
+
+    ApprovalController(Reviewers reviewers, ReviewPolicy policy, ReviewStore store, Confirmations confirmations) {
+        this.reviewers = reviewers;
+        this.policy = policy;
+        this.store = store;
+        this.confirmations = confirmations;
+    }
+
+    @GetMapping("/review-denied")
+    @ResponseStatus(HttpStatus.FORBIDDEN)
+    String denied(Model model) {
+        model.addAttribute("message", "Sign in with an authorized GitHub account to review proposals.");
+        return "review-message";
+    }
+
+    @GetMapping("/approvals")
+    String dashboard(@RequestParam(defaultValue = "0") int page, Model model) {
+        reviewers.current();
+        if (page < 0 || page > 10000) throw invalid();
+        var rows = store.page(policy.repo(), page);
+        rows.forEach(this::redact);
+        model.addAttribute("counts", store.counts(policy.repo()));
+        model.addAttribute("rows", rows);
+        model.addAttribute("page", page);
+        return "approvals";
+    }
+
+    private void redact(Map<String, Object> row) {
+        row.replaceAll((key, value) -> value instanceof String text ? policy.clean(text) : value);
+    }
+
+    @GetMapping("/approvals/{id}/executions")
+    String executions(@PathVariable UUID id, Model model) {
+        reviewers.current();
+        var p = store.read(policy.repo(), id, false);
+        model.addAttribute("proposal", p);
+        model.addAttribute("rows", store.executions(p.id()));
+        return "executions";
+    }
+
+    @GetMapping("/approvals/{id}")
+    String detail(@PathVariable UUID id, Model model) {
+        reviewers.current();
+        var p = store.read(policy.repo(), id, false);
+        if (!p.status().equals("PENDING_APPROVAL")) return render(p, null, List.of(), null, model);
+        try {
+            var labels = policy.labels();
+            return render(p, policy.current(p), labels, new Selection(p.labels(), policy.clean(p.comment())), model);
+        } catch (RetryableException | FatalException | RateLimitedException | ResponseStatusException unavailable) {
+            model.addAttribute("warning", "Cannot verify this issue. Only rejection is available.");
+            return render(p, null, List.of(), null, model);
+        }
+    }
+
+    private String render(Proposal p, Issue issue, List<String> labels, Selection actions, Model model) {
+        var fields = new java.util.LinkedHashMap<>(p.details());
+        redact(fields);
+        var tools = store.tools(p.run());
+        tools.forEach(this::redact);
+        model.addAttribute("proposal", p);
+        model.addAttribute("fields", fields);
+        model.addAttribute("tools", tools);
+        model.addAttribute("evidence", policy.clean(p.evidence()));
+        model.addAttribute("labels", labels);
+        model.addAttribute("storedLabels", p.labels().stream().map(policy::clean).toList());
+        model.addAttribute("storedComment", policy.clean(p.comment()));
+        if (issue != null) {
+            if (!labels.containsAll(p.labels()) && !model.containsAttribute("warning")) {
+                model.addAttribute("warning", "Some proposed labels are no longer available. Review the current choices.");
+            }
+            model.addAttribute("stale", !SnapshotHash.review(issue).equals(p.snapshot()));
+            model.addAttribute("title", policy.clean(issue.title()));
+            model.addAttribute("body", policy.clean(issue.body()));
+            model.addAttribute("state", issue.state());
+            model.addAttribute("currentLabels", issue.labels().stream().map(Label::name).map(policy::clean).toList());
+            if ("open".equals(issue.state())) model.addAttribute("actions", actions);
+        }
+        return "proposal";
+    }
+
+    @PostMapping("/approvals/{id}/reject")
+    String reject(@PathVariable UUID id, HttpServletRequest request) {
+        var actor = reviewers.current();
+        validate(request, Set.of("revision", "reason", "_csrf"));
+        var p = pending(id, request);
+        store.reject(p, actor, policy.reason(required(request, "reason")));
+        return "redirect:/approvals";
+    }
+
+    @PostMapping("/approvals/{id}/{operation:save|approve}")
+    String submit(@PathVariable UUID id, @PathVariable String operation, HttpServletRequest request,
+                  HttpServletResponse response, Model model) {
+        var actor = reviewers.current();
+        boolean approve = operation.equals("approve");
+        validate(request, approve ? Set.of("revision", "labels", "comment", "ticket", "_csrf")
+                : Set.of("revision", "labels", "comment", "_csrf"));
+        var p = pending(id, request);
+        var labels = policy.labels();
+        var selected = request.getParameterValues("labels");
+        var comment = required(request, "comment").replace("\r\n", "\n");
+        var actions = policy.sanitize(p, labels, selected == null ? List.of() : List.of(selected), comment);
+        if (!actions.comment().equals(comment)) {
+            response.setStatus(409);
+            model.addAttribute("warning", "Comment changed for safety. Review the sanitized draft and submit again.");
+            return render(p, policy.current(p), labels, actions, model);
+        }
+        if (!approve) {
+            store.save(p, actions);
+            return "redirect:/approvals/" + id;
+        }
+        var issue = policy.current(p);
+        policy.eligible(issue, actions);
+        UUID ticket = null;
+        if (request.getParameter("ticket") != null) {
+            String value = required(request, "ticket");
+            if (!value.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) throw invalid();
+            ticket = UUID.fromString(value);
+        } else if (!SnapshotHash.review(issue).equals(p.snapshot())) {
+            response.setStatus(409);
+            model.addAttribute("ticket", confirmations.issue(ReviewStore.binding(p, actor, issue, actions)));
+            return render(p, issue, labels, actions, model);
+        }
+        store.approve(p, actor, issue, actions, ticket);
+        return "redirect:/approvals/" + id + "/executions";
+    }
+
+    private Proposal pending(UUID id, HttpServletRequest request) {
+        var p = store.read(policy.repo(), id, false);
+        try {
+            p.pending(Integer.parseInt(required(request, "revision")));
+        } catch (NumberFormatException ignored) { throw invalid(); }
+        return p;
+    }
+
+    private static String required(HttpServletRequest request, String key) {
+        var value = request.getParameter(key);
+        if (value == null) throw invalid();
+        return value;
+    }
+
+    private static void validate(HttpServletRequest request, Set<String> allowed) {
+        if (request.getQueryString() != null) throw invalid();
+        request.getParameterMap().forEach((name, values) -> {
+            if (!allowed.contains(name) || (!name.equals("labels") && values.length != 1)) throw invalid();
+        });
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    String error(ResponseStatusException error, HttpServletResponse response, Model model) {
+        response.setStatus(error.getStatusCode().value());
+        model.addAttribute("message", switch (response.getStatus()) {
+            case 409 -> "Review conflict. Reload the proposal and review the latest issue and actions.";
+            case 404 -> "Proposal unavailable.";
+            default -> "Invalid submission. Check the labels, comment, reason and selected actions.";
+        });
+        return "review-message";
+    }
+
+    @ExceptionHandler({RetryableException.class, FatalException.class, RateLimitedException.class})
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    String unavailable(Model model) {
+        model.addAttribute("message", "GitHub unavailable. No decision was recorded. Try again later.");
+        return "review-message";
+    }
+}

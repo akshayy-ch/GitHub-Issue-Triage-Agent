@@ -13,7 +13,11 @@ import com.github.tomakehurst.wiremock.WireMockServer;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.ai.chat.messages.SystemMessage;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.tool.ToolCallback;
 
 import static com.akshay.triageagent.agent.AgentFixtures.*;
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
@@ -55,6 +59,172 @@ class GeminiTransportTests {
         assertThat(SERVER.getAllServeEvents()).hasSize(expected);
     }
 
+    private Prompts pinned(String body) {
+        return Prompts.build(issue("Parse",body,"open",new com.akshay.triageagent.github.GithubResponses.Author(
+                42,"user","User"),"NONE"),List.of(),REDACT,LIMITS,PRICE,"c".repeat(40),List.of(),"fixture/test");
+    }
+
+    private Prompt collection(Prompts data,ToolCallback... tools) {
+        var options=org.springframework.ai.google.genai.GoogleGenAiChatOptions.builder()
+                .model(PRICE.model()).temperature(LIMITS.temperature().doubleValue())
+                .maxOutputTokens(LIMITS.maxOutputTokens()).includeExtendedUsageMetadata(true)
+                .toolCallbacks(tools).build();
+        return new Prompt(List.of(new SystemMessage(
+                data.system()+Prompts.mode(false,false)),
+                new UserMessage(data.user())),options);
+    }
+
+    @Test void legacyBackslashPlanUnderstatesRealRequest() {
+        var data=pinned("\\".repeat(2000));
+        var run=context(job,60000);
+        var prompt=collection(data,new SimilarIssues(mock(GithubReader.class),REDACT),new SearchCode());
+        long history=Json.bytes(data.system())+Json.bytes(data.user())+1024+Json.bytes(Prompts.mode(false,false));
+        long declared=history+Json.bytes(SimilarIssues.SCHEMA)+Json.bytes(SearchCode.SCHEMA)+512;
+        assertThat(run.canCollectAndAnswer(declared,history)).isTrue();
+        var reservation=run.reserve(declared);
+        var attempt=new GeminiTransport.Invocation(run,reservation.input());
+        assertThatThrownBy(()->transport.call(prompt,attempt)).isInstanceOfSatisfying(RunLimit.class,
+                limit->assertThat(limit.integrityFailure()).isTrue());
+        assertThat(attempt.sent.get()).isFalse();
+        assertThat(attempt.over).isTrue();
+        receipts(0);
+        run.reconcile(reservation,null,attempt.sent.get(),attempt.status,0);
+        verify(journal).reconcile(eq(reservation),argThat(o->o.disposition().equals("NOT_SENT")
+                && o.cost().equals(reservation.cost())));
+
+        // Measure exactly the same prompt separately against local WireMock with room to serialize it.
+        SERVER.stubFor(post(PATH).willReturn(okJson(BODY)));
+        transport.call(prompt,new GeminiTransport.Invocation(context(job,60000),30000));
+        receipts(1);
+        int actual=SERVER.getAllServeEvents().getFirst().getRequest().getBody().length;
+        System.out.printf("A1 legacy limit=%d actual=%d%n",reservation.input()-512,actual);
+        assertThat(actual).isGreaterThan(reservation.input()-512);
+    }
+
+    @Test void backslashWitnessDowngradesBeforeSending() {
+        SERVER.stubFor(post(PATH).willReturn(okJson(BODY)));
+        var run=context(job,60000);
+        var result=new AgentLoop(transport,mock(GithubReader.class),REDACT).execute(run,pinned("\\".repeat(2000)));
+        receipts(1);
+        assertThat(result.fallback()).isFalse();
+        var request=SERVER.getAllServeEvents().getFirst().getRequest();
+        assertThat(Json.parse(request.getBodyAsString(),30000).has("tools")).isFalse();
+        var captor=org.mockito.ArgumentCaptor.forClass(RunJournal.Reservation.class);
+        verify(journal).reserve(captor.capture());
+        var reservation=captor.getValue();
+        System.out.printf("A1 final limit=%d actual=%d%n",reservation.input()-512,request.getBody().length);
+        assertThat(request.getBody().length).isLessThanOrEqualTo(reservation.input()-512);
+        assertThat(request.getBody().length).isLessThanOrEqualTo((reservation.input()-512)*4/5);
+        verify(journal).reconcile(eq(reservation),argThat(o->o.disposition().equals("OBSERVED")));
+        verify(journal,never()).tool(any());
+    }
+    @Test void noAffordableFinalRequest() {
+        var reader=mock(GithubReader.class);
+        var agent=new AgentLoop(transport,reader,REDACT);
+        assertThatThrownBy(()->agent.execute(context(job,60000),pinned("\\".repeat(8000))))
+                .isInstanceOfSatisfying(RunLimit.class,limit->{
+                    assertThat(limit.reason()).isEqualTo("BUDGET");
+                    assertThat(limit.integrityFailure()).isFalse();
+                });
+        receipts(0);
+        verifyNoInteractions(journal,reader);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"issues","code","both"})
+    void serializedDeclarations(String selection) {
+        var data=pinned("fixture");
+        var tools=new ArrayList<ToolCallback>();
+        if (!selection.equals("code")) tools.add(new SimilarIssues(mock(GithubReader.class),REDACT));
+        if (!selection.equals("issues")) tools.add(new SearchCode());
+        var run=context(job,60000);
+        int declarations=GeminiWire.declarationBytes(tools);
+        long planned=GeminiWire.promptBytes(data.system()+Prompts.mode(false,false),data.user())+declarations;
+        var reservation=run.reserve(planned);
+        SERVER.stubFor(post(PATH).willReturn(okJson(BODY)));
+        var invocation=new GeminiTransport.Invocation(run,reservation.input());
+        var reply=transport.call(collection(data,tools.toArray(ToolCallback[]::new)),invocation);
+        run.reconcile(reservation,reply,invocation.sent.get(),invocation.status,0);
+        receipts(1);
+        var request=SERVER.getAllServeEvents().getFirst().getRequest();
+        var root=Json.parse(request.getBodyAsString(),30000);
+        var nativeTools=root.get("tools");
+        var functions=nativeTools.get(0).get("functionDeclarations");
+        assertThat(functions.size()).isEqualTo(tools.size());
+        for (var tool : tools) {
+            var definition=tool.getToolDefinition();
+            var actual=functions.valueStream().filter(f->definition.name().equals(f.get("name").asString()))
+                    .findFirst().orElseThrow();
+            assertThat(actual.get("description").asString()).isEqualTo(definition.description());
+            assertThat(actual.get("parameters").get("properties").propertyNames())
+                    .containsExactlyInAnyOrderElementsOf(Json.parse(definition.inputSchema(),2048)
+                            .get("properties").propertyNames());
+        }
+        int serialized=Json.bytes(Json.encode(Map.of("tools",nativeTools)));
+        System.out.printf("Sizing %s declarations=%d estimated=%d body=%d plan=%d%n",
+                selection,serialized,declarations,request.getBody().length,planned);
+        assertThat(serialized).isLessThanOrEqualTo(declarations);
+        assertThat((long)request.getBody().length).isLessThanOrEqualTo(planned);
+        verify(journal).reconcile(eq(reservation),argThat(o->o.disposition().equals("OBSERVED")));
+    }
+
+    private void verifySizing(String label,int turns) {
+        receipts(turns);
+        var reservations=org.mockito.ArgumentCaptor.forClass(RunJournal.Reservation.class);
+        verify(journal,times(turns)).reserve(reservations.capture());
+        var requests=SERVER.getAllServeEvents().reversed();
+        for (int i=0;i<turns;i++) {
+            var r=reservations.getAllValues().get(i);
+            int size=requests.get(i).getRequest().getBody().length;
+            System.out.printf("Sizing %s turn=%d limit=%d actual=%d%n",label,i+1,r.input()-512,size);
+            assertThat(size).isLessThanOrEqualTo(r.input()-512);
+            // Invert ceil(5 * bytes / 4) to check the plan before the independent safety margin.
+            assertThat(size).isLessThanOrEqualTo((r.input()-512)*4/5);
+            verify(journal).reconcile(eq(r),argThat(o->o.disposition().equals("OBSERVED") && o.cost().equals(r.cost())));
+        }
+    }
+
+    @ParameterizedTest @ValueSource(strings={"quotes","controls","unicode"})
+    void escapedTextAndRepair(String kind) {
+        String body=switch(kind) {
+            case "quotes" -> "\"".repeat(1450);
+            case "controls" -> "\u0001\t\n\r".repeat(270);
+            default -> "λ😃漢".repeat(380);
+        };
+        exchanges(List.of(Map.of("text","bad")));
+        var result=new AgentLoop(transport,mock(GithubReader.class),REDACT).execute(context(job,60000),pinned(body));
+        assertThat(result.fallback()).isFalse();
+        verifySizing(kind,2);
+        var last=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000);
+        assertThat(last.has("tools")).isFalse();
+        assertThat(last.get("contents").get(1).get("parts").get(0).get("text").asString())
+                .isEqualTo(Prompts.repair(ModelOutputException.Reason.ANSWER_JSON));
+    }
+
+    @ParameterizedTest @ValueSource(ints={0,1})
+    void maximumNativeReplay(int excess) {
+        String id="\\".repeat(256);
+        var part=new HashMap<>(function(SearchCode.NAME,id,Map.of("query","Parse")));
+        part.put("thoughtSignature","YWJj");
+        var thought=new HashMap<String,Object>(Map.of("thought",true,"text","x"));
+        var parts=List.of(thought,part);
+        var content=Map.of("role","model","parts",parts);
+        int ceiling=RunContext.ARGUMENT+RunContext.TEXT+RunContext.ID+RunContext.METADATA;
+        int initial=Json.bytes(Json.encode(content))+10*parts.size()+Json.bytes(Json.encode(id));
+        thought.put("text","x".repeat(1+ceiling-initial+excess));
+        exchanges(parts);
+        if (excess>0) {
+            assertThatThrownBy(()->invoke(context(job,60000))).isInstanceOfSatisfying(RunLimit.class,
+                    e->assertThat(e.reason()).isEqualTo("BUDGET"));
+            verifySizing("over-history",1);
+            verify(journal,never()).tool(any());
+            return;
+        }
+        assertThat(invoke(context(job,60000)).fallback()).isFalse();
+        verifySizing("max-history",2);
+        var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
+        assertThat(contents.get(1)).isEqualTo(Json.parse(Json.encode(content),30000));
+        assertThat(contents.get(2).get("parts").get(0).get("functionResponse").get("id").asString()).isEqualTo(id);
+    }
     @Test void unownedModelCallCannotTransmit() throws ReflectiveOperationException {
         var field = GeminiTransport.class.getDeclaredField("model");
         field.setAccessible(true);
@@ -210,6 +380,7 @@ class GeminiTransportTests {
         assertThat(reply.get("name").asString()).isEqualTo(SimilarIssues.NAME);
         assertThat(reply.get("id").asString()).isEqualTo("one");
         assertThat(reply.get("response").get("hits")).isEqualTo(Json.parse("[]",10));
+        verifySizing("object",2);
     }
     @Test void nativeArrayResponse() throws Exception {
         var handle=mock(com.akshay.triageagent.snapshot.RepositorySnapshotManager.Handle.class);
@@ -223,6 +394,7 @@ class GeminiTransportTests {
         var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
         var reply=contents.get(2).get("parts").get(0).get("functionResponse");
         assertThat(reply.get("id").asString()).isEqualTo("code");
+        verifySizing("array",2);
         assertThat(run.snippets).hasSize(1);
         assertThat(reply.get("response").get("result")).isEqualTo(Json.parse(Json.encode(run.snippets),4096));
     }
@@ -268,7 +440,38 @@ class GeminiTransportTests {
         assertThatThrownBy(()->wire.correlate(request,4096)).isInstanceOf(java.net.ProtocolException.class);
         assertThat(wire.correlationFailure).isTrue();
         receipts(0);
+
+        var mismatched=new Prompt(List.of(new UserMessage("fixture"),
+                request(SearchCode.NAME,"{\"query\":\"x\"}"),
+                ToolResponseMessage.builder().responses(List.of(response)).build()));
+        assertBlockedBeforeSend(mismatched,true);
     }
+    @Test void independentSizeGuardRejectsBeforeSend() {
+        assertBlockedBeforeSend(new Prompt("x".repeat(16000)),false);
+    }
+
+    // Perturb only the prompt after planning. The real transport, loop and reconciliation still run.
+    private void assertBlockedBeforeSend(Prompt malformed,boolean mismatch) {
+        var bridge=mock(GeminiTransport.class);
+        when(bridge.call(any(),any())).thenAnswer(i->transport.call(malformed,i.getArgument(1)));
+        var agent=new AgentLoop(bridge,mock(GithubReader.class),REDACT);
+        var failure=assertThatThrownBy(()->agent.execute(context(job,60000),prompts()));
+        if (mismatch) failure.isInstanceOfSatisfying(ProviderFailure.class,
+                e->assertThat(e.kind()).isEqualTo(ProviderFailure.Kind.PROVIDER_PROTOCOL));
+        else failure.isInstanceOfSatisfying(RunLimit.class,e->assertThat(e.integrityFailure()).isTrue());
+        var capture=org.mockito.ArgumentCaptor.forClass(GeminiTransport.Invocation.class);
+        verify(bridge).call(any(),capture.capture());
+        var invocation=capture.getValue();
+        assertThat(invocation.call.get()).isNotNull();
+        assertThat(invocation.wire.correlationFailure).isEqualTo(mismatch);
+        assertThat(invocation.over).isEqualTo(!mismatch);
+        assertThat(invocation.sent.get()).isFalse();
+        verify(journal).reserve(any());
+        verify(journal).reconcile(any(),argThat(o->o.disposition().equals("NOT_SENT") && o.status()==null));
+        verify(journal,never()).tool(any());
+        receipts(0);
+    }
+
     @Test void tooLarge() {
         SERVER.stubFor(post(PATH).willReturn(okJson(BODY+" ".repeat(262144))));
         assertThatThrownBy(() -> invoke(context(job,10000))).isInstanceOf(ProviderFailure.class);

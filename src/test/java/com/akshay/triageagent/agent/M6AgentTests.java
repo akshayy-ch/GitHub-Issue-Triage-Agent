@@ -276,6 +276,38 @@ class M6AgentTests {
         assertThat(inv.failure()).isInstanceOf(expected);
     }
 
+    @ParameterizedTest @ValueSource(ints={-1,0,1})
+    void cumulativeInputAndRoundedCostBoundary(int delta) {
+        var price=new Pricing("rounding",PRICE.model(),PRICE.categories(),new java.math.BigDecimal("1.000001"),true);
+        // Three independent reservations: prior 600, collect 6000, then base 5000 + 8450 + quoted 64.
+        int prior=1262, collect=8012, answer=17487;
+        int total=prior+collect+answer;
+        var exact=price.charge(prior+4096).add(price.charge(collect+4096)).add(price.charge(answer+4096));
+        for (boolean costBound : List.of(false,true)) {
+            var budget=costBound ? exact.add(java.math.BigDecimal.valueOf(delta,6)) : LIMITS.maxCostUsdPerRun();
+            var settings=new com.akshay.triageagent.config.AgentProperties(6,10,LIMITS.runDeadline(),
+                    costBound?30000:total+delta,budget,"v3",2048,16384,4096,LIMITS.temperature(),
+                    LIMITS.maintainerAssociations());
+            var run=new RunContext(UUID.randomUUID(),job(),settings,price,journal);
+            var previous=run.reserve(600);
+            assertThat(previous.input()).isEqualTo(prior);
+            run.reconcile(previous,response(new AssistantMessage(RESULT),12),true,200,1);
+            assertThat(run.canCollectAndAnswer(6000,5000)).isEqualTo(delta>=0);
+            if (delta>=0) {
+                assertThat(run.availableBytes()).isEqualTo(64);
+                var current=run.reserve(6000);
+                assertThat(current.input()).isEqualTo(collect);
+                run.reconcile(current,response(new AssistantMessage(RESULT),12),true,200,1);
+                var last=run.reserve(13580);
+                assertThat(last.input()).isEqualTo(answer);
+                assertThat(previous.cost().add(current.cost()).add(last.cost())).isEqualByComparingTo(exact);
+                assertThatThrownBy(()->run.reserve(1)).isInstanceOf(RunLimit.class);
+            } else {
+                assertThat(run.availableBytes()).isLessThan(64);
+                assertThat(run.reserve(5000).turn()).isEqualTo(2);
+            }
+        }
+    }
     @Test void affordabilityReservesWorstAllowedHistory() {
         assertThat(ctx.canCollectAndAnswer(11000,10000)).isFalse();
         assertThat(ctx.canCollectAndAnswer(6000,5000)).isTrue();

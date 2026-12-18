@@ -24,17 +24,13 @@ public record Prompts(String system, String user, String replayHash, Set<String>
         return repair ? REPAIR : finalOnly ? FINAL : COLLECT;
     }
 
-    static int modeBytes() {
-        return Math.max(Json.bytes(COLLECT),Math.max(Json.bytes(FINAL),Json.bytes(REPAIR)));
-    }
-
     static String repair(ModelOutputException.Reason reason) {
         return reason.guidance+" Return all eight fields. Without evidence use [], null duplicateOfIssue and human review.";
     }
 
     static List<String> contract() {
         var parts=new java.util.ArrayList<>(List.of(SYSTEM,USER,COLLECT,FINAL,REPAIR,
-                "once-each-sequential-repair-once-v4","validate-v4","plain-text-v3",
+                "once-each-sequential-repair-once-v4","validate-v4","plain-text-v3","wire-sizing-v2",
                 SearchCode.NAME,SearchCode.DESCRIPTION,SearchCode.SCHEMA,
                 SimilarIssues.NAME,SimilarIssues.DESCRIPTION,SimilarIssues.SCHEMA));
         for (var reason : ModelOutputException.Reason.values()) parts.add(reason.name()+"="+repair(reason));

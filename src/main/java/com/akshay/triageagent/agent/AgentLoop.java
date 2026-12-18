@@ -18,6 +18,7 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.google.genai.GoogleGenAiChatOptions;
+import org.springframework.ai.tool.ToolCallback;
 
 public final class AgentLoop {
     private final BiFunction<Prompt, GeminiTransport.Invocation, ChatResponse> model;
@@ -53,28 +54,43 @@ public final class AgentLoop {
         State state=State.COLLECT_EVIDENCE;
         boolean issuesUsed=false,codeUsed=false;
         List<Message> history = new ArrayList<>();
-        history.add(new SystemMessage(prompts.system()));
+        long historyBytes=0;
+        String collectSystem=prompts.system()+Prompts.mode(false,false);
+        String finalSystem=prompts.system()+Prompts.mode(true,false);
+        history.add(new SystemMessage(collectSystem));
         history.add(new UserMessage(prompts.user()));
-        long bytes = Json.bytes(prompts.system()) + Json.bytes(prompts.user()) + 1024 + Prompts.modeBytes();
+        long collectBase=GeminiWire.promptBytes(collectSystem,prompts.user());
+        long finalBase=GeminiWire.promptBytes(finalSystem,prompts.user());
         for (int i = 0; i < run.limits.maxModelTurns(); i++) {
             run.check();
             boolean issues=!issuesUsed && run.remaining()>=TimeUnit.SECONDS.toNanos(20);
             boolean source=!codeUsed;
-            long requestBytes=bytes+(issues ? Json.bytes(SimilarIssues.SCHEMA)+256 : 0)
-                    +(source ? Json.bytes(SearchCode.SCHEMA)+256 : 0);
-            if (state==State.COLLECT_EVIDENCE && (!run.canCollectAndAnswer(requestBytes,bytes) || !issues && !source))
-                state=State.FINAL_ONLY;
+            var tools=new ArrayList<ToolCallback>(2);
+            String system=finalSystem;
+            long requestBytes=finalBase+historyBytes;
+            if (state==State.REPAIR_ONLY) {
+                system=prompts.system()+Prompts.mode(true,true);
+                requestBytes=GeminiWire.promptBytes(system,prompts.user())+historyBytes;
+            } else if (state==State.COLLECT_EVIDENCE) {
+                if (issues) tools.add(search);
+                if (source) tools.add(code);
+                long collection=collectBase+historyBytes+GeminiWire.declarationBytes(tools);
+                if (!tools.isEmpty() && run.canCollectAndAnswer(collection,requestBytes)) {
+                    system=collectSystem;
+                    requestBytes=collection;
+                } else {
+                    state=State.FINAL_ONLY;
+                }
+            }
             boolean finalOnly=state!=State.COLLECT_EVIDENCE;
             var options = GoogleGenAiChatOptions.builder().model(run.pricing.model())
                     .temperature(run.limits.temperature().doubleValue()).maxOutputTokens(run.limits.maxOutputTokens())
                     .includeExtendedUsageMetadata(true);
             if (finalOnly) options.responseMimeType("application/json");
-            else if (issues && source) options.toolCallbacks(search,code);
-            else if (issues) options.toolCallbacks(search);
-            else options.toolCallbacks(code);
-            history.set(0,new SystemMessage(prompts.system()+Prompts.mode(finalOnly,state==State.REPAIR_ONLY)));
+            else options.toolCallbacks(tools.toArray(ToolCallback[]::new));
+            history.set(0,new SystemMessage(system));
             var request = new Prompt(List.copyOf(history), options.build());
-            var reservation = run.reserve(finalOnly ? bytes : requestBytes);
+            var reservation = run.reserve(requestBytes);
             var invocation = new GeminiTransport.Invocation(run, reservation.input());
             ChatResponse response = null;
             long start = System.nanoTime();
@@ -155,7 +171,7 @@ public final class AgentLoop {
                 state=State.REPAIR_ONLY;
                 String reason=Prompts.repair(rejected.reason);
                 history.add(new UserMessage(reason));
-                bytes+=Json.bytes(reason)+256;
+                historyBytes+=Json.bytes(Json.encode(reason))+256;
                 continue;
             }
 
@@ -166,7 +182,9 @@ public final class AgentLoop {
             history.add(assistant);
             history.add(ToolResponseMessage.builder().responses(List.of(
                     new ToolResponseMessage.ToolResponse(call.id(), call.name(), result))).build());
-            bytes += historyGrowth + Json.bytes(Json.encode(result));
+            // The result is already JSON. Its quoted form adds at most one escape per byte plus two quotes,
+            // matching the 2*m+2 lookahead. The response wrapper is in the history envelope.
+            historyBytes += historyGrowth + Json.bytes(Json.encode(result));
         }
         throw run.stop(RunLimit.Reason.TURN_CAP);
     }

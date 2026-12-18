@@ -3,11 +3,14 @@ package com.akshay.triageagent.agent;
 import java.io.IOException;
 import java.net.ProtocolException;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse;
+
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okio.Buffer;
+import org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse;
+import org.springframework.ai.tool.ToolCallback;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -23,6 +26,22 @@ final class GeminiWire {
     boolean correlationFailure;
     private boolean unsupported;
     int bytes;
+
+    // Text is nested in the SDK's JSON document, including the JSON inside the user message.
+    // Keep the existing 1024 bytes for contents/parts, roles and generationConfig only.
+    static long promptBytes(String system, String user) {
+        return 1024L + Json.bytes(Json.encode(system)) + Json.bytes(Json.encode(user));
+    }
+
+    static int declarationBytes(List<ToolCallback> tools) {
+        if (tools.isEmpty()) return 0;
+        var declarations=tools.stream().map(ToolCallback::getToolDefinition)
+                .map(tool->Map.of("name",tool.name(),"description",tool.description(),
+                        "parameters",Json.parse(tool.inputSchema(),RunContext.ARGUMENT)))
+                .toList();
+        // Pinned adapter groups definitions together. The enclosing braces cover the joining comma.
+        return Json.bytes(Json.encode(Map.of("tools",List.of(Map.of("functionDeclarations",declarations)))));
+    }
 
     void inspect(String json, int limit) {
         try {

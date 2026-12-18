@@ -19,6 +19,10 @@ record GeminiProcessor(JobQueue jobs, JdbcTemplate jdbc, GithubReader reader, Ag
 
     @Override public Runnable process(JobContext job) {
         job.check();
+        // Both the configured reader and the V10 event tuple are immutable.
+        if (job.repository()==null || !com.akshay.triageagent.config.RepositoryProperties.validFullName(job.repository())
+                || !job.repository().equalsIgnoreCase(reader.repository()))
+            throw new RepositoryMismatch();
         if (job.issueNumber() == null) throw new FatalException();
         GithubResponses.Issue issue;
         String reason;
@@ -37,11 +41,11 @@ record GeminiProcessor(JobQueue jobs, JdbcTemplate jdbc, GithubReader reader, Ag
         job.check();
         try (var handle=snapshots==null ? null : snapshots.acquire()) {
             String sha=handle==null ? null : handle.sha();
-            var prompts=Prompts.build(issue,labels,redactor,limits,pricing,sha,groups,reader.repository());
+            var prompts=Prompts.build(issue,labels,redactor,limits,pricing,sha,groups,job.repository());
             var store=new RunStore(jdbc,jobs,job,pricing);
             var id=store.start(issue,prompts,limits.promptVersion(),sha);
             MDC.put("runId",id.toString());
-            var context=new RunContext(id,job,limits,pricing,store,handle,reader.repository());
+            var context=new RunContext(id,job,limits,pricing,store,handle,job.repository());
             var result=answer(context,prompts);
             String hash=SnapshotHash.review(issue);
             return () -> store.stage(context,hash,result);

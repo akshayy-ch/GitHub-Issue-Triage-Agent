@@ -27,7 +27,9 @@ public final class RunContext {
     final RepositorySnapshotManager.Handle snapshot;
     final String repository;
     boolean canCollect() { return steps<limits.maxToolCalls() && availableBytes()>=64 && !lastSlot(); }
-    private final long started = System.nanoTime();
+    private final java.util.function.LongSupplier clock;
+    private final long started;
+    private int resultAllowance = Integer.MAX_VALUE;
     private int turns, steps, input, output, resultBytes;
     private long observedInput, observedOutput;
     private BigDecimal spent = BigDecimal.ZERO;
@@ -38,6 +40,13 @@ public final class RunContext {
 
     public RunContext(UUID runId,JobContext job,AgentProperties limits,Pricing pricing,RunJournal journal,
                       RepositorySnapshotManager.Handle snapshot,String repository) {
+        this(runId,job,limits,pricing,journal,snapshot,repository,System::nanoTime);
+    }
+
+    RunContext(UUID runId,JobContext job,AgentProperties limits,Pricing pricing,RunJournal journal,
+               RepositorySnapshotManager.Handle snapshot,String repository,java.util.function.LongSupplier clock) {
+        this.clock=clock;
+        this.started=clock.getAsLong();
         this.snapshot=snapshot;
         this.repository=repository;
         this.runId = runId;
@@ -47,9 +56,9 @@ public final class RunContext {
         this.journal = journal;
     }
 
-    public long elapsed() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started); }
+    public long elapsed() { return TimeUnit.NANOSECONDS.toMillis(clock.getAsLong() - started); }
 
-    long remaining() { return limits.runDeadline().toNanos() - (System.nanoTime() - started); }
+    long remaining() { return limits.runDeadline().toNanos() - (clock.getAsLong() - started); }
 
     public void check() {
         job.check();
@@ -67,7 +76,7 @@ public final class RunContext {
     }
 
     int availableBytes() {
-        return Math.min(limits.maxResultBytes(), limits.maxToolBytes() - resultBytes);
+        return Math.min(resultAllowance, Math.min(limits.maxResultBytes(), limits.maxToolBytes() - resultBytes));
     }
 
     void addBytes(String result) {
@@ -78,23 +87,36 @@ public final class RunContext {
 
     boolean lastSlot() { return turns + 1 == limits.maxModelTurns(); }
 
+    // Bound the serialized additions, including JSON escaping. Keep opaque metadata intact.
+    static final int ARGUMENT = 4098, TEXT = 512, ID = 1024, METADATA = 2048, ENVELOPE = 768;
+
     boolean canCollectAndAnswer(long request,long history) {
-        if (!canCollect() || request>limits.maxInputTokens()) return false;
-        long response=history+768+64;
-        long first=request+(request+3)/4+512;
-        long second=response+(response+3)/4+512;
-        int maxOutput=limits.maxOutputTokens()*2;
-        return input+first+second<=limits.maxInputTokens()
-                && spent.add(pricing.charge(first+maxOutput)).add(pricing.charge(second+maxOutput))
-                    .compareTo(limits.maxCostUsdPerRun())<=0;
+        resultAllowance = Integer.MAX_VALUE;
+        if (!canCollect() || request > limits.maxInputTokens()) return false;
+        long first = estimate(request);
+        long fixed = history + ARGUMENT + TEXT + ID + METADATA + ENVELOPE;
+        int maxOutput = limits.maxOutputTokens()*2;
+        int low = 0, high = availableBytes();
+        while (low < high) {
+            int mid = (low + high + 1)/2;
+            long second = estimate(fixed + 2L*mid + 2);
+            if (input + first + second <= limits.maxInputTokens()
+                    && spent.add(pricing.charge(first+maxOutput)).add(pricing.charge(second+maxOutput))
+                    .compareTo(limits.maxCostUsdPerRun()) <= 0) low = mid;
+            else high = mid - 1;
+        }
+        resultAllowance = low;
+        return low >= 64;
     }
+
+    private static long estimate(long bytes) { return bytes + (bytes+3)/4 + 512; }
 
     Reservation reserve(long serializedEstimate) {
         check();
         if (turns >= limits.maxModelTurns()) throw stop(TURN_CAP);
         // One token per serialized UTF-8 byte, plus 25% and fixed envelope allowance.
         if (serializedEstimate < 0 || serializedEstimate > limits.maxInputTokens()) throw stop(BUDGET);
-        long next = serializedEstimate + (serializedEstimate + 3) / 4 + 512;
+        long next = estimate(serializedEstimate);
         if (next > limits.maxInputTokens() || next + input > limits.maxInputTokens()) throw stop(BUDGET);
         int out = 2 * limits.maxOutputTokens();
         BigDecimal cost = pricing.charge(next + out);
@@ -103,8 +125,7 @@ public final class RunContext {
         input += reservation.input();
         output += out;
         spent = spent.add(cost);
-        journal.reserve(reservation);
-        check();
+        journal.reserve(reservation); // caller owns reconciliation before checking time again
         return reservation;
     }
 
@@ -139,11 +160,20 @@ public final class RunContext {
         }
         boolean excess = in > r.input() || out > r.output() || exposure > r.input() + r.output()
                 || (usage != null && count(usage.candidates()) > limits.maxOutputTokens());
-        journal.reconcile(r, new Observation(state, usage, version, status, millis, charge));
+        boolean invalid=response != null && (!known || excess || version == null || !(version.equals(pricing.model())
+                || version.equals("models/" + pricing.model())));
+        try {
+            journal.reconcile(r, new Observation(state, usage, version, status, millis, charge));
+        } catch (org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException
+                 | IllegalStateException database) {
+            job.check();
+            if (!invalid) throw database;
+            var integrity=new RunLimit(BUDGET,true);
+            integrity.addSuppressed(database);
+            throw integrity;
+        }
         job.check();
-        if (response != null && (!known || excess || version == null || !(version.equals(pricing.model())
-                || version.equals("models/" + pricing.model())))) throw new RunLimit(BUDGET, true);
-        check();
+        if (invalid) throw new RunLimit(BUDGET,true);
     }
 
     private static boolean positive(Integer value) { return value != null && value > 0; }

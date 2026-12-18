@@ -42,12 +42,15 @@ final class OutputValidator implements DraftSanitizer.References {
                 if (sentence>=0) cut=sentence+1;
             }
             if (!Character.isWhitespace(safe.charAt(cut))) {
-                int start=Math.max(safe.lastIndexOf(' ',cut),safe.lastIndexOf('\n',cut))+1;
-                int finish=safe.indexOf(' ',cut);
-                String token=safe.substring(start,finish<0?safe.length():finish);
-                if (token.matches("(?s).*[./:#].*") || token.matches("[0-9]+")) cut=start;
+                int start=cut,finish=cut;
+                while (start>0 && !Character.isWhitespace(safe.charAt(start-1))) start--;
+                while (finish<safe.length() && !Character.isWhitespace(safe.charAt(finish))) finish++;
+                String token=safe.substring(start,finish);
+                if (!token.matches("\\p{L}++") || run.snippets.stream().anyMatch(hit->hit.path().equals(token)))
+                    cut=start;
             }
-            safe=sanitizer.sanitize(safe.substring(0,cut),this);
+            String prefix=safe.substring(0,cut).stripTrailing().replaceFirst("(?i)\\bissue$","").stripTrailing();
+            safe=prefix.equals(sanitizer.sanitize(prefix,this))?prefix:"";
         }
         if (!safe.equals(input)) note(field,"SANITIZED_OR_TRUNCATED");
         return safe;

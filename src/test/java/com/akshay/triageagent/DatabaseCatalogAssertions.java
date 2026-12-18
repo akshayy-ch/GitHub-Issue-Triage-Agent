@@ -12,6 +12,11 @@ final class DatabaseCatalogAssertions {
 
     static void verifyTables(JdbcTemplate jdbc) {
         assertThat(jdbc.queryForList("""
+                SELECT tgname::text FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O'
+                    AND tgfoid='public.reject_event_reassignment()'::regprocedure
+                """,String.class)).containsExactlyInAnyOrder("immutable_delivery_event","immutable_job_event",
+                        "immutable_run_event","immutable_proposal_event");
+        assertThat(jdbc.queryForList("""
                 SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
                 """, String.class)).containsExactlyInAnyOrder("flyway_schema_history", "webhook_deliveries",
                 "triage_jobs", "triage_runs", "tool_invocations", "proposed_actions", "action_executions", "model_invocations");

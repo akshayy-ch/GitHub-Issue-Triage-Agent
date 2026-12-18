@@ -45,7 +45,7 @@ class WorkerTests {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void transientFinalizationRetriesOnlyDatabaseWork(boolean failed) throws Exception {
         var queue = mock(JobQueue.class);
-        var job = new JobContext(UUID.randomUUID(), UUID.randomUUID(), 1, 1, 4, 7, new JobContext.Cancellation());
+        var job = new JobContext(UUID.randomUUID(), UUID.randomUUID(), 1, 1, 4, 7, "fixture/test", new JobContext.Cancellation());
         when(queue.claim(anyString(), any())).thenReturn(Optional.of(job));
         var outage = new org.springframework.dao.DataAccessResourceFailureException("fixture");
         if (failed) {

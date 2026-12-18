@@ -252,8 +252,10 @@ class AgentTests {
             "{\"keywords\":\"abc def ghi\",\"includeClosed\":false,\"includeClosed\":true}",
             "{\"keywords\":\"abc def ghi\",\"includeClosed\":false}{}"})
     void invalidArguments(String args) {
-        assertThatThrownBy(() -> loop(p -> response(request(SimilarIssues.NAME,args), 10),github)
-                .execute(run(LIMITS),prompts())).isInstanceOf(ModelOutputException.class);
+        assertThat(loop(p -> response(request(SimilarIssues.NAME,args), 10),github)
+                .execute(run(LIMITS),prompts()).fallback()).isTrue();
+        verify(journal,times(2)).reserve(any());
+        verify(journal,never()).tool(any());
         verifyNoInteractions(github);
     }
 
@@ -261,8 +263,8 @@ class AgentTests {
         var call = request(SimilarIssues.NAME,ARGS).getToolCalls().getFirst();
         for (var bad : List.of(request("write",ARGS), AssistantMessage.builder().content("")
                 .toolCalls(List.of(call,call)).build())) {
-            assertThatThrownBy(() -> loop(p -> response(bad,10),github).execute(run(LIMITS),prompts()))
-                    .isInstanceOf(ModelOutputException.class);
+            assertThat(loop(p -> response(bad,10),github).execute(run(LIMITS),prompts()).fallback()).isTrue();
+            verify(journal,never()).tool(any());
         }
         assertThatThrownBy(() -> new SimilarIssues(github,REDACT).call(ARGS)).isInstanceOf(ModelOutputException.class);
         verifyNoInteractions(github);
@@ -294,10 +296,9 @@ class AgentTests {
             calls.incrementAndGet();
             return response(request(SimilarIssues.NAME,ARGS),10);
         };
-        assertThatThrownBy(() -> loop(stubborn,github).execute(run(LIMITS),
-                new Prompts("system","fixture","hash",Set.of())))
-                .isInstanceOf(ModelOutputException.class);
-        assertThat(calls.get()).isEqualTo(2);
+        assertThat(loop(stubborn,github).execute(run(LIMITS),
+                new Prompts("system","fixture","hash",Set.of())).fallback()).isTrue();
+        assertThat(calls.get()).isEqualTo(3);
         var hard=run(LIMITS);
         for (int i=0;i<6;i++) hard.reserve(1);
         assertThatThrownBy(() -> hard.reserve(1)).isInstanceOfSatisfying(RunLimit.class,
@@ -342,8 +343,10 @@ class AgentTests {
 
     @Test void shortRemainingWindowPreventsSearch() {
         var ctx = run(limits(6,10,Duration.ofSeconds(10),30000,4096));
-        assertThatThrownBy(() -> loop(twoTurns(new AtomicInteger()),github).execute(ctx,prompts()))
-                .isInstanceOf(ModelOutputException.class);
+        var calls=new AtomicInteger();
+        assertThat(loop(twoTurns(calls),github).execute(ctx,prompts()).fallback()).isFalse();
+        assertThat(calls.get()).isEqualTo(2);
+        verify(journal,never()).tool(any());
         verifyNoInteractions(github);
     }
 

@@ -50,7 +50,7 @@ public record Prompts(String system, String user, String replayHash, Set<String>
                 Integer.toString(limits.maxInputTokens()), limits.runDeadline().toString(),
                 Integer.toString(limits.maxModelTurns()), Integer.toString(limits.maxToolCalls()),
                 Integer.toString(limits.maxToolBytes()), Integer.toString(limits.maxResultBytes()),
-                "once-each-sequential-repair-once-v2","validate-v2","plain-text-v1",Json.encode(groups),
+                "once-each-sequential-repair-once-v3","validate-v3","plain-text-v2",Json.encode(groups),
                 repository==null?"UNAVAILABLE":repository,
                 SearchCode.NAME,SearchCode.DESCRIPTION,SearchCode.SCHEMA,
                 limits.promptVersion(), decimal(limits.temperature()), Integer.toString(limits.maxOutputTokens()),

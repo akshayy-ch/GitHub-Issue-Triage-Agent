@@ -37,6 +37,10 @@ final class SimilarIssues implements ToolCallback {
     private record Hit(int number, String title, String state, String excerpt) {}
 
     String dispatch(RunContext run, ToolCall call) {
+        return prepare(run,call).get();
+    }
+
+    java.util.function.Supplier<String> prepare(RunContext run, ToolCall call) {
         run.check();
         if (!NAME.equals(call.name()) || !"function".equals(call.type())) throw new ModelOutputException();
         var args = Json.parse(call.arguments(), 2048);
@@ -51,6 +55,10 @@ final class SimilarIssues implements ToolCallback {
         int words = keywords.split(" ").length;
         if (words < 3 || words > 8 || !args.get("includeClosed").isBoolean()) throw new ModelOutputException();
         boolean closed = args.get("includeClosed").asBoolean();
+        return () -> execute(run,keywords,closed);
+    }
+
+    private String execute(RunContext run,String keywords,boolean closed) {
         if (run.remaining() < TimeUnit.SECONDS.toNanos(20)) throw run.stop(DEADLINE);
         int step = run.reserveTool();
         long start = System.nanoTime();

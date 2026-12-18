@@ -49,4 +49,36 @@ class ArchiveTransportTests {
                 .hasMessageNotContaining("sensitive").hasNoCause();
         assertThat(requests).hasSize(2);
     }
+
+    @ParameterizedTest @ValueSource(ints={200,503})
+    void wirePermitAndHeaderIsolation(int status) throws Exception {
+        var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+        var seen=new java.util.concurrent.CopyOnWriteArrayList<com.sun.net.httpserver.Headers>();
+        server.createContext("/",exchange->{
+            try(exchange) {
+                seen.add(exchange.getRequestHeaders());
+                if (seen.size()==1) {
+                    exchange.getResponseHeaders().set("Location",DEST);
+                    exchange.getResponseHeaders().set("Set-Cookie","fixture=value");
+                    exchange.sendResponseHeaders(302,-1);
+                } else {
+                    exchange.getResponseHeaders().set("Retry-After","0");
+                    exchange.sendResponseHeaders(status,1);
+                    exchange.getResponseBody().write(42);
+                }
+            }
+        });
+        server.start();
+        var builder=new OkHttpClient.Builder().addInterceptor(chain->chain.proceed(chain.request().newBuilder()
+                .url("http://127.0.0.1:"+server.getAddress().getPort()+"/").build()));
+        try(var downloader=new GithubArchiveDownloader(new RepositoryProperties("org","repo"),"fixture",builder)) {
+            long end=System.nanoTime()+5_000_000_000L;
+            if(status==200) assertThat(downloader.download(SHA,end)).containsExactly(42);
+            else assertThatThrownBy(()->downloader.download(SHA,end)).isInstanceOf(IOException.class);
+            assertThat(seen).hasSize(2);
+            assertThat(seen.getFirst().getFirst("Authorization")).isEqualTo("Bearer fixture");
+            assertThat(seen.getLast().getFirst("Authorization")).isNull();
+            assertThat(seen.getLast().getFirst("Cookie")).isNull();
+        } finally { server.stop(0); }
+    }
 }

@@ -13,8 +13,8 @@ final class ProposalStager {
                 SELECT pg_advisory_xact_lock(hashtextextended(
                     'triage-proposal:v1:' || d.repository_key || ':' || d.issue_number::text,0))
                 FROM triage_jobs j JOIN webhook_deliveries d ON d.id=j.delivery_id
-                WHERE j.id=? AND d.issue_number=?
-                """, (rs,i)->true,job.jobId(),job.issueNumber());
+                WHERE j.id=? AND d.issue_number=? AND d.repository_key=? AND d.id=?
+                """, (rs,i)->true,job.jobId(),job.issueNumber(),job.repository(),job.deliveryId());
     }
 
     private record Prior(UUID id,UUID run,boolean newer,String status) {}

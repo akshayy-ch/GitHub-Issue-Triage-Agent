@@ -66,9 +66,10 @@ public final class JobQueue {
                     AND next_run_at <= statement_timestamp() AND attempt_count < max_attempts
                     ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
                 RETURNING j.id,j.delivery_id,j.lease_version,j.attempt_count,j.max_attempts,
-                    (SELECT issue_number FROM webhook_deliveries WHERE id=j.delivery_id)
+                    (SELECT issue_number FROM webhook_deliveries WHERE id=j.delivery_id),
+                    (SELECT repository_key FROM webhook_deliveries WHERE id=j.delivery_id)
                 """, (rs, n) -> new JobContext(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
-                rs.getLong(3), rs.getInt(4), rs.getInt(5), rs.getObject(6, Integer.class),
+                rs.getLong(3), rs.getInt(4), rs.getInt(5), rs.getObject(6, Integer.class), rs.getString(7),
                 new JobContext.Cancellation()), owner, leaseMillis).stream().findFirst();
             if (result.isPresent() && stopping.getAsBoolean()) {
                 throw new java.util.concurrent.CancellationException();
@@ -197,6 +198,8 @@ public final class JobQueue {
             // The job row is locked and fenced. Only consecutive unguided refunds advance the delay.
             int minutes = 0;
             String detail = failure instanceof SnapshotFailure malformed ? malformed.category() : diagnostic;
+            if (failure instanceof RepositoryMismatch) detail="REPOSITORY_MISMATCH";
+            if (failure instanceof com.akshay.triageagent.agent.ProviderFailure provider) detail=provider.kind().name();
             if (refund && failure instanceof RateLimitedException limit && limit.unguided()) {
                 String previous = jdbc.queryForObject("SELECT last_error FROM triage_jobs WHERE id=?",
                         String.class, job.jobId());

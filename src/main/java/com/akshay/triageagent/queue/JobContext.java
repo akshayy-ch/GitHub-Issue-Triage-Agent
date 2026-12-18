@@ -4,7 +4,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public record JobContext(UUID jobId, UUID deliveryId, long leaseVersion, int attempt, int maxAttempts,
-                         Integer issueNumber, Cancellation cancellation) {
+                         Integer issueNumber, String repository, Cancellation cancellation) {
     public static final class Cancellation {
         private final AtomicBoolean cancelled = new AtomicBoolean();
 

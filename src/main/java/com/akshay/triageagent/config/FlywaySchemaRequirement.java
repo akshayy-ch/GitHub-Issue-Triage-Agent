@@ -17,7 +17,8 @@ final class FlywaySchemaRequirement implements SchemaRequirement {
             new Migration("6", "V6__action_executions.sql"),
             new Migration("7", "V7__model_invocations.sql"),
             new Migration("8", "V8__accounting_integrity.sql"),
-            new Migration("9", "V9__issue_proposal_staging.sql"));
+            new Migration("9", "V9__issue_proposal_staging.sql"),
+            new Migration("10", "V10__event_order_immutability.sql"));
 
     private static final int REQUIRED_TABLES = 7;
 

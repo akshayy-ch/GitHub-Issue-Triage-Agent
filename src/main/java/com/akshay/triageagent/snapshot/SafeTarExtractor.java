@@ -3,7 +3,7 @@ package com.akshay.triageagent.snapshot;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
-import java.util.zip.GZIPInputStream;
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
 import org.apache.commons.compress.archivers.tar.*;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -51,6 +51,36 @@ final class SafeTarExtractor {
 
         // Limit extensions to Git's commit comment and long path records. Let Commons
         // interpret the TAR and PAX formats only after bounding the metadata payload.
+        private static String field(byte[] header,int offset,int length) throws IOException {
+            int end=offset;
+            while (end<offset+length && header[end]!=0) end++;
+            for (int i=end;i<offset+length;i++) require(header[i]==0);
+            return java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .decode(java.nio.ByteBuffer.wrap(header,offset,end-offset)).toString();
+        }
+
+        private static void path(String raw,boolean directory) throws IOException {
+            if (directory && raw.endsWith("/")) raw=raw.substring(0,raw.length()-1);
+            int slash=raw.indexOf('/');
+            require(slash<0 ? RepositoryPaths.valid(raw)
+                    : RepositoryPaths.valid(raw.substring(0,slash)) && RepositoryPaths.valid(raw.substring(slash+1)));
+        }
+
+        // Only POSIX ustar. Check the wire fields independently of any logical PAX override.
+        private static void physical(byte[] header,TarArchiveEntry entry) throws IOException {
+            require("ustar".equals(field(header,TarConstants.MAGIC_OFFSET,TarConstants.MAGICLEN)));
+            String name=field(header,0,TarConstants.NAMELEN);
+            String prefix=field(header,345,TarConstants.PREFIXLEN);
+            require(!name.startsWith("/") && !name.isEmpty());
+            String full=prefix.isEmpty()?name:prefix+"/"+name;
+            if (entry.isPaxHeader() || entry.isGlobalPaxHeader()) {
+                require(full.length()<=255);
+                path(full.startsWith("./PaxHeaders.X/")?full.substring(2):full,false);
+            } else {
+                path(full,entry.getLinkFlag()=='5');
+            }
+        }
+
         private void metadata(TarArchiveEntry entry) throws IOException {
             int size=(int)entry.getSize();
             require(++extensions<=2 && size>0 && size<=4096);
@@ -67,6 +97,7 @@ final class SafeTarExtractor {
             } else {
                 require(field.startsWith("path=") && field.indexOf('\\')<0
                         && field.codePoints().noneMatch(Character::isISOControl));
+                path(field.substring(5),true);
             }
         }
         @Override protected byte[] readRecord() throws IOException {
@@ -82,6 +113,7 @@ final class SafeTarExtractor {
             for (byte value : header) require(value!='\\');
             TarArchiveEntry entry = new TarArchiveEntry(header);
             require(entry.isCheckSumOK() && entry.getSize()>=0 && entry.getSize()<=ENTRY);
+            physical(header,entry);
             switch (entry.getLinkFlag()) {
                 case 'g', 'x' -> metadata(entry);
                 case '0', 0, '5' -> extensions=0;
@@ -98,7 +130,9 @@ final class SafeTarExtractor {
         var files = new ArrayList<String>();
         Path root = directory.toRealPath();
         String top = null;
-        try (var gzip = new GZIPInputStream(new Limited(compressed, COMPRESSED, deadline));
+        try (var framed=new BufferedInputStream(new Limited(compressed,COMPRESSED,deadline));
+             var gzip=GzipCompressorInputStream.builder().setInputStream(framed)
+                     .setDecompressConcatenated(false).get();
              var expanded = new Limited(gzip,EXPANDED,deadline);
              var tar = new CheckedTar(new PushbackInputStream(expanded,4096))) {
             TarArchiveEntry e;
@@ -145,6 +179,7 @@ final class SafeTarExtractor {
             while ((n=expanded.read(padding))!=-1) {
                 for (int i=0;i<n;i++) require(padding[i]==0);
             }
+            require(framed.read()==-1);
         }
         return files.stream().sorted().toList();
     }

@@ -201,4 +201,136 @@ class SnapshotTests {
             }
         }
     }
+
+    private byte[] gzip(byte[] raw) throws IOException {
+        var bytes=new ByteArrayOutputStream();
+        try(var out=new GZIPOutputStream(bytes)) { out.write(raw); }
+        return bytes.toByteArray();
+    }
+
+    @ParameterizedTest @ValueSource(ints={0,1,2,3,4})
+    void exactMember(int mode) throws IOException {
+        byte[] member=archive('0',"root/file");
+        byte[] raw=new GZIPInputStream(new ByteArrayInputStream(member)).readAllBytes();
+        var data=new ByteArrayOutputStream();
+        data.write(member);
+        switch (mode) {
+            case 0 -> data.write(1);
+            case 1 -> data.write(gzip(new byte[512]));
+            case 2 -> data.write(member,0,8);
+            default -> {
+                data.reset();
+                raw=Arrays.copyOf(raw,raw.length+512);
+                if (mode==3) raw[raw.length-1]=1;
+                data.write(gzip(raw));
+            }
+        }
+        if (mode==4) assertThat(extract(data.toByteArray())).containsExactly("file");
+        else assertThatThrownBy(()->extract(data.toByteArray())).isInstanceOf(IOException.class);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"/root/a","root/../b","C:/root/file","//server/path","root/NUL"})
+    void unsafePhysicalOrPax(String path) throws IOException {
+        for (boolean physical : List.of(true,false)) {
+            var bytes=new ByteArrayOutputStream();
+            try (var tar=new TarArchiveOutputStream(new GZIPOutputStream(bytes))) {
+                var header=new TarArchiveEntry("root/paxheader",(byte)'x');
+                String data=" path="+(physical?"root/safe":path)+"\n";
+                data=(data.length()+2)+data;
+                header.setSize(data.length());
+                tar.putArchiveEntry(header);
+                tar.write(data.getBytes());
+                tar.closeArchiveEntry();
+                tar.putArchiveEntry(new TarArchiveEntry(physical?path:"root/file",(byte)'0',true));
+                tar.closeArchiveEntry();
+            }
+            assertThatThrownBy(()->extract(bytes.toByteArray())).isInstanceOf(IOException.class);
+            assertThat(root).isEmptyDirectory();
+        }
+    }
+
+    @Test void saturationIncludesFailedCleanup() throws IOException {
+        var reader=mock(GithubReader.class);
+        var downloads=mock(GithubArchiveDownloader.class);
+        when(reader.defaultRevision()).thenReturn(SHA,"b".repeat(40),"c".repeat(40),"d".repeat(40));
+        when(downloads.download(anyString(),anyLong())).thenReturn(archive('0',"root/file"));
+        var allow=new java.util.concurrent.atomic.AtomicBoolean();
+        try(var manager=new RepositorySnapshotManager(reader,downloads,path->allow.get())) {
+            for(int i=0;i<4;i++) manager.refresh();
+            verify(downloads,times(3)).download(anyString(),anyLong());
+            allow.set(true);
+            manager.refresh();
+            try(var held=manager.acquire()) { assertThat(held.sha()).isEqualTo("d".repeat(40)); }
+        } finally { allow.set(true); }
+    }
+
+    @Test void shutdownInterruptsRefresh() throws Exception {
+        var reader=mock(GithubReader.class);
+        var downloads=mock(GithubArchiveDownloader.class);
+        var entered=new CountDownLatch(1);
+        var stopped=new CountDownLatch(1);
+        when(reader.defaultRevision()).thenAnswer(i->{
+            entered.countDown();
+            try { new CountDownLatch(1).await(); }
+            catch (InterruptedException done) { stopped.countDown(); }
+            return SHA;
+        });
+        try(var manager=new RepositorySnapshotManager(reader,downloads)) {
+            manager.start();
+            assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(stopped.getCount()).isZero();
+        verify(downloads,never()).download(anyString(),anyLong());
+    }
+
+    @Test void localDeadlineAndChunkCancellation() throws IOException {
+        var time=new java.util.concurrent.atomic.AtomicLong();
+        var guard=new CodeIndex.Guard(()->time.addAndGet(2_000_000_000L),time::get);
+        assertThatThrownBy(()->CodeIndex.guarded(root,List.of(),"a","missing",guard))
+                .isInstanceOf(CodeIndex.Expired.class);
+        Files.writeString(root.resolve("a"),"x".repeat(199999)+"!");
+        var checks=new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(()->CodeIndex.search(root,List.of("a"),"!","",()->{
+            if (checks.incrementAndGet()==12) throw new CancellationException();
+        })).isInstanceOf(CancellationException.class);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"badPrefix","absoluteName","badUtf8","valid"})
+    void validateRawUstarPrefixAndName(String mode) throws IOException {
+        var raw=new GZIPInputStream(new ByteArrayInputStream(archive('0',"src/file"))).readAllBytes();
+        byte[] prefix=(mode.equals("badPrefix")?"/root":"root").getBytes();
+        System.arraycopy(prefix,0,raw,345,prefix.length);
+        if(mode.equals("absoluteName")) raw[0]='/';
+        if(mode.equals("badUtf8")) raw[1]=(byte)0xFF;
+        Arrays.fill(raw,148,156,(byte)' ');
+        TarUtils.formatCheckSumOctalBytes(TarUtils.computeCheckSum(Arrays.copyOf(raw,512)),raw,148,8);
+        if(mode.equals("valid")) assertThat(extract(gzip(raw))).containsExactly("src/file");
+        else assertThatThrownBy(()->extract(gzip(raw))).isInstanceOf(IOException.class);
+    }
+
+    @Test void missingOwnershipMarkerDefersDeletion() throws IOException {
+        var reader=mock(GithubReader.class);
+        var downloads=mock(GithubArchiveDownloader.class);
+        when(reader.defaultRevision()).thenReturn(SHA,"b".repeat(40));
+        when(downloads.download(anyString(),anyLong())).thenReturn(archive('0',"root/file"));
+        var token=new java.util.concurrent.atomic.AtomicReference<Path>();
+        try(var manager=new RepositorySnapshotManager(reader,downloads,path->{
+            if (token.get()==null) {
+                try(var names=Files.list(path)) {
+                    var marker=names.filter(p->p.getFileName().toString().startsWith("owner-")).findFirst().orElseThrow();
+                    token.set(marker);
+                    Files.move(marker,path.resolve("held"));
+                } catch(IOException error) { throw new UncheckedIOException(error); }
+            }
+            return true;
+        })) {
+            manager.refresh();
+            manager.refresh();
+            Path marker=token.get();
+            try {
+                assertThat(marker.resolveSibling("source").resolve("file")).isRegularFile();
+            } finally { Files.move(marker.resolveSibling("held"),marker); }
+        }
+        assertThat(token.get().getParent()).doesNotExist();
+    }
 }

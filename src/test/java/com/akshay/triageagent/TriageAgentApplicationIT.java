@@ -281,11 +281,11 @@ class TriageAgentApplicationIT {
             "DELETE FROM public.flyway_schema_history WHERE version = '3'",
             "UPDATE public.flyway_schema_history SET version = '2' WHERE version = '3'",
             "UPDATE public.flyway_schema_history SET script = 'fixture-untrusted-marker' WHERE version = '2'",
-            "UPDATE public.flyway_schema_history SET installed_rank = 10 WHERE version = '2'",
+            "UPDATE public.flyway_schema_history SET installed_rank = 11 WHERE version = '2'",
             """
             INSERT INTO public.flyway_schema_history
                 (installed_rank, version, description, type, script, installed_by, execution_time, success)
-            VALUES (10, '10', 'future', 'SQL', 'V10__future.sql', 'fixture', 1, true)
+            VALUES (11, '11', 'future', 'SQL', 'V11__future.sql', 'fixture', 1, true)
             """,
             "DROP TABLE public.action_executions",
             "DROP TABLE public.model_invocations",
@@ -453,7 +453,7 @@ class TriageAgentApplicationIT {
         // PostgreSQL orders NaN above every finite numeric. Reproduce V7, then restore the fixture.
         assertThat(jdbc.update("UPDATE model_invocations SET usd_per_million='NaN', reserved_cost='NaN', accounted_cost='NaN'")).isOne();
         jdbc.update("UPDATE model_invocations SET usd_per_million=1,reserved_cost=1,accounted_cost=1");
-        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isEqualTo(3);
         assertSuccessfulMigrations(jdbc);
         for (String column : List.of("usd_per_million", "reserved_cost", "accounted_cost")) {
             for (String value : List.of("NaN", "Infinity", "-Infinity", "0", "-1")) {
@@ -484,7 +484,7 @@ class TriageAgentApplicationIT {
         UUID delivery = insertDelivery(jdbc, "upgrade", "issues", "opened", 42);
         UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "c".repeat(64));
         UUID run = insertRun(jdbc, job, 1L);
-        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isEqualTo(4);
         assertSuccessfulMigrations(jdbc);
         assertThat(jdbc.queryForObject("SELECT snapshot_json IS NULL AND replay_hash IS NULL FROM triage_runs WHERE id=?",
                 Boolean.class, run)).isTrue();
@@ -523,7 +523,7 @@ class TriageAgentApplicationIT {
             var history = assertSuccessfulMigrations(jdbc(context));
             for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
                     "V3__triage_runs.sql", "V4__tool_invocations.sql",
-                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql", "V8__accounting_integrity.sql", "V9__issue_proposal_staging.sql"}) {
+                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql", "V8__accounting_integrity.sql", "V9__issue_proposal_staging.sql", "V10__event_order_immutability.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -931,7 +931,7 @@ class TriageAgentApplicationIT {
             UUID other=insertRunFixtureJob(jdbc,"second","b");
             insertProposal(jdbc,insertRun(jdbc,other,1),other,"PENDING_APPROVAL");
         }
-        var flyway=Flyway.configure().dataSource(source).load();
+        var flyway=Flyway.configure().dataSource(source).target("9").load();
         if (!history.equals("valid")) {
             assertThatThrownBy(flyway::migrate).isInstanceOf(org.flywaydb.core.api.FlywayException.class);
             assertThat(jdbc.queryForObject("SELECT count(*) FROM proposed_actions WHERE approval_status='PENDING_APPROVAL'",
@@ -1225,7 +1225,9 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "8", "script", "V8__accounting_integrity.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "9", "script", "V9__issue_proposal_staging.sql", "success", true)));
+                        "version", "9", "script", "V9__issue_proposal_staging.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "10", "script", "V10__event_order_immutability.sql", "success", true)));
         return history;
     }
 
@@ -1397,5 +1399,33 @@ class TriageAgentApplicationIT {
         assertThat(body.path("status").asString()).isEqualTo(status);
         assertThat(body.has("details")).isFalse();
         assertThat(body.has("components")).isFalse();
+    }
+
+    @Test void upgradeNinePreservesHistoryAndFreezesOrdering() {
+        var jdbc=fixtureJdbc();
+        var source=jdbc.getDataSource();
+        Flyway.configure().dataSource(source).target("9").load().migrate();
+        UUID job=insertRunFixtureJob(jdbc,"historical","a");
+        insertProposal(jdbc,insertRun(jdbc,job,1),job,"PENDING_APPROVAL");
+        String query="SELECT j.id,j.issue_updated_at,d.received_at,d.repository_key FROM triage_jobs j JOIN webhook_deliveries d ON d.id=j.delivery_id";
+        var before=jdbc.queryForList(query);
+        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isOne();
+        rejected(()->jdbc.update("UPDATE triage_jobs SET issue_updated_at=issue_updated_at+interval '1 second'"),
+                "23514","immutable_job_event");
+        rejected(()->jdbc.update("UPDATE webhook_deliveries SET received_at=received_at+interval '1 second'"),
+                "23514","immutable_delivery_event");
+        assertThat(jdbc.update("UPDATE triage_jobs SET next_run_at=now(),status=status")).isOne();
+        assertThat(jdbc.queryForList(query)).isEqualTo(before);
+        UUID replacement=insertRun(jdbc,job,2);
+        rejected(()->jdbc.update("UPDATE proposed_actions SET run_id=?",replacement),
+                "23514","immutable_proposal_event");
+        UUID unused=insertRunFixtureJob(jdbc,"unreferenced","b");
+        rejected(()->jdbc.update("UPDATE triage_jobs SET id=gen_random_uuid() WHERE id=?",unused),
+                "23514","immutable_job_event");
+        rejected(()->jdbc.update("UPDATE webhook_deliveries SET repo_full_name='other/repo' WHERE id IN (SELECT delivery_id FROM triage_jobs WHERE id=?)",unused),
+                "23514","immutable_delivery_event");
+        insertRun(jdbc,unused,1);
+        rejected(()->jdbc.update("UPDATE triage_runs SET issue_number=43 WHERE job_id=?",unused),
+                "23514","immutable_run_event");
     }
 }

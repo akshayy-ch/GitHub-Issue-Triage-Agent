@@ -34,7 +34,7 @@ public final class AgentFixtures {
     }
 
     public static JobContext job() {
-        return new JobContext(UUID.randomUUID(), UUID.randomUUID(), 1, 1, 4, 1, new JobContext.Cancellation());
+        return new JobContext(UUID.randomUUID(), UUID.randomUUID(), 1, 1, 4, 1, "fixture/test", new JobContext.Cancellation());
     }
 
     public static Issue issue(String title, String body, String state, Author user, String association, Label... labels) {

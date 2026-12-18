@@ -15,7 +15,12 @@ public final class DraftSanitizer {
         String sha();
     }
     private static final Pattern AMBIGUOUS_LINES=Pattern.compile("(?i)\\blines? +[0-9]");
-    private static final Pattern NUMBERED_ISSUE=Pattern.compile("(?i)\\bissue +([0-9]++)\\b");
+    private static final Pattern EXPLICIT=Pattern.compile(
+            "(?i)\\bissue\\b\\s*+(?:number\\b\\s*+)?[:]?\\s*+\\(?\\s*+([0-9]++)\\)?");
+    private static final Pattern COMMIT=Pattern.compile("(?i)(?<![\\p{L}\\p{N}])[a-f0-9]{7,64}(?![\\p{L}\\p{N}])");
+    private static final Pattern BLOCK=Pattern.compile("^(?:[0-9]+[.)]|[-+])(?: |$)|^[-+0-9.]+(?: .*|$)");
+    private static final Pattern AMBIGUOUS_ISSUE=Pattern.compile(
+            "(?i)\\bissue\\b\\s*+(?:number\\b\\s*+)?[^\\p{L}\\p{N}\\s]*+\\p{N}");
     private static final Pattern ISSUE=Pattern.compile("(?i)(?:([a-z0-9_.-]+/[a-z0-9_.-]+))?#([1-9][0-9]{0,9})");
     private static final Pattern CODE=Pattern.compile("([\\p{L}0-9_./-]++)(?:(?:#L|:)([0-9]++)(?:-L?([0-9]++))?)?");
     private static final Pattern MENTION=Pattern.compile("@([A-Za-z0-9_-]++)(?:/([A-Za-z0-9_-]++))?");
@@ -39,16 +44,24 @@ public final class DraftSanitizer {
                 .replace("\r\n","\n").replace('\r','\n').replace('\t',' ')
                 .replaceAll("[\\p{Cf}\\p{Zl}\\p{Zp}\\p{Cc}&&[^\\n]]","")
                 .replaceAll("\\p{Zs}"," ");
+        String original=normalized;
+        normalized=EXPLICIT.matcher(original).replaceAll(match -> {
+            String value=match.group();
+            boolean balanced=value.contains("(")==value.endsWith(")");
+            int next=match.end();
+            boolean complete=next==original.length() || Character.isWhitespace(original.charAt(next))
+                    || ".,!?".indexOf(original.charAt(next))>=0
+                    && (next+1==original.length() || Character.isWhitespace(original.charAt(next+1)));
+            return balanced && complete && refs.issue(match.group(1)) ? "issue "+match.group(1) : "#invalid";
+        });
         StringBuilder output=new StringBuilder();
         for (String raw : redactor.apply(normalized).replace("[redacted]","REDACTED").split("\n")) {
             String line=raw.strip();
-            if (line.isEmpty() || AMBIGUOUS_LINES.matcher(line).find() || line.startsWith("/") || line.matches("[-+0-9.]+(?: .*|$)")) continue;
-            boolean ungrounded=false;
-            var issues=NUMBERED_ISSUE.matcher(line);
-            while (issues.find()) {
-                if (!refs.issue(issues.group(1))) { ungrounded=true; break; }
-            }
-            if (ungrounded) continue;
+            if (line.isEmpty() || AMBIGUOUS_LINES.matcher(line).find() || line.startsWith("/") || BLOCK.matcher(line).find()
+                    || COMMIT.matcher(line).find()) continue;
+            // Every explicit numeric form must now be a complete canonical reference.
+            if (AMBIGUOUS_ISSUE.matcher(line.replaceAll("\\bissue [0-9]++(?=[.,!?]?(?: |$))","")).find())
+                continue;
             var words=new ArrayList<String>();
             for (String token : line.split(" +")) {
                 String word=word(token,refs);

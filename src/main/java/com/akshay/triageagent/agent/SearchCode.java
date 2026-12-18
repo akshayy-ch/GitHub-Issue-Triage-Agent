@@ -1,6 +1,7 @@
 package com.akshay.triageagent.agent;
 
 import java.io.IOException;
+import com.akshay.triageagent.snapshot.CodeIndex;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import com.akshay.triageagent.snapshot.RepositoryPaths;
@@ -22,6 +23,10 @@ final class SearchCode implements ToolCallback {
     @Override public String call(String args) { throw new ModelOutputException(); }
 
     String dispatch(RunContext run,ToolCall call,Redactor redact) {
+        return prepare(run,call,redact).get();
+    }
+
+    java.util.function.Supplier<String> prepare(RunContext run,ToolCall call,Redactor redact) {
         run.check();
         if (!NAME.equals(call.name()) || !"function".equals(call.type())) throw new ModelOutputException();
         var args=Json.parse(call.arguments(),2048);
@@ -31,29 +36,44 @@ final class SearchCode implements ToolCallback {
         String path=prefix ? Json.string(args.get("pathPrefix"),240) : "";
         if (q.isBlank() || Json.bytes(q)>256 || q.codePoints().anyMatch(Character::isISOControl)
                 || !path.isEmpty() && !RepositoryPaths.valid(path)) throw new ModelOutputException();
+        return () -> execute(run,redact,q,path);
+    }
+
+    private String execute(RunContext run,Redactor redact,String q,String path) {
         long start=System.nanoTime();
+        var guard=new CodeIndex.Guard(run::check,System::nanoTime);
         int step=run.reserveTool();
         var returned=new ArrayList<Snippet>();
         String error=null;
+        String result;
         try {
             if (run.snapshot==null || run.snapshot.sha()==null) throw new IOException();
-            for (var hit : run.snapshot.search(q,path,run::check)) {
-                run.check();
+            for (var hit : run.snapshot.search(q,path,guard)) {
+                guard.run();
                 if (!redact.data(hit.path()).equals(hit.path()) || hit.content().length()>run.availableBytes()) continue;
-                returned.add(new Snippet(run.snapshot.sha(),hit.path(),hit.lineStart(),hit.lineEnd(),redact.data(hit.content())));
+                String content=redact.data(hit.content());
+                int lines=hit.lineEnd()-hit.lineStart()+1;
+                if (hit.lineStart()<1 || lines>40 || content.split("\n",-1).length!=lines) continue;
+                returned.add(new Snippet(run.snapshot.sha(),hit.path(),hit.lineStart(),hit.lineEnd(),content));
                 if (Json.bytes(Json.encode(returned))>run.availableBytes()) returned.removeLast();
             }
-        } catch (IOException unavailable) {
+            result=Json.encode(returned);
+            guard.run();
+        } catch (IOException | CodeIndex.Expired failure) {
             returned.clear();
-            error="CODE_UNAVAILABLE";
+            run.check();
+            error=failure instanceof CodeIndex.Expired ? "CODE_TIMEOUT" : "CODE_UNAVAILABLE";
+            result="{\"error\":\"code search unavailable\"}";
         }
-        run.check();
-        String result=error==null ? Json.encode(returned) : "{\"error\":\"code search unavailable\"}";
         run.addBytes(result);
         run.journal.tool(new RunJournal.Tool(step,NAME,Json.encode(Map.of("query",redact.data(q),"pathPrefix",redact.data(path))),
                 result,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start),error==null,error));
         run.check();
-        run.snippets.addAll(returned);
+        if (!returned.isEmpty()) {
+            try { guard.run(); }
+            catch (CodeIndex.Expired timeout) { return "[]"; }
+            run.snippets.addAll(returned);
+        }
         return result;
     }
 }

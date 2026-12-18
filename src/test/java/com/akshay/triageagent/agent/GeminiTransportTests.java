@@ -110,7 +110,7 @@ class GeminiTransportTests {
 
     @Test void tooLarge() {
         SERVER.stubFor(post(PATH).willReturn(okJson(BODY+" ".repeat(262144))));
-        assertThatThrownBy(() -> invoke(context(job,10000))).isInstanceOf(ModelOutputException.class);
+        assertThatThrownBy(() -> invoke(context(job,10000))).isInstanceOf(ProviderFailure.class);
         receipts(1);
     }
 

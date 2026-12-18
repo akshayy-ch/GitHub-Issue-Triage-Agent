@@ -135,7 +135,7 @@ public final class QueueWorker implements AutoCloseable {
         }
     }
 
-    private void finalizeClaim(JobContext job, Exception outcome, Runnable completion) {
+    void finalizeClaim(JobContext job, Exception outcome, Runnable completion) {
         for (int attempt = 0; attempt < 2; attempt++) {
             job.check();
             try {

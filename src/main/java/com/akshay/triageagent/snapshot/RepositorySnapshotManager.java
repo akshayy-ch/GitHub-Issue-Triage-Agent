@@ -15,12 +15,20 @@ public final class RepositorySnapshotManager implements AutoCloseable {
     private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("repository-refresh").factory());
     private final AtomicBoolean busy=new AtomicBoolean();
-    private final Set<Path> owned=new HashSet<>();
+    private record Ownership(BasicFileAttributes identity,Path marker) {}
+    private final Map<Path,Ownership> owned=new HashMap<>();
+    private final java.util.function.Predicate<Path> cleanupAllowed;
     private final Set<Path> retired=new HashSet<>();
     private Snapshot current;
     private boolean closed;
 
     public RepositorySnapshotManager(GithubReader reader,GithubArchiveDownloader downloader) {
+        this(reader,downloader,path -> true);
+    }
+
+    RepositorySnapshotManager(GithubReader reader,GithubArchiveDownloader downloader,
+                              java.util.function.Predicate<Path> cleanupAllowed) {
+        this.cleanupAllowed=cleanupAllowed;
         this.reader=reader;
         this.downloader=downloader;
     }
@@ -46,7 +54,7 @@ public final class RepositorySnapshotManager implements AutoCloseable {
         public String sha() { return snapshot==null ? null : snapshot.sha; }
         public List<CodeIndex.Hit> search(String query,String prefix,Runnable check) throws IOException {
             if (released || snapshot==null) throw new IOException("No snapshot");
-            return CodeIndex.search(snapshot.root,snapshot.files,query,prefix,check);
+            return CodeIndex.search(snapshot.root.resolve("source"),snapshot.files,query,prefix,check);
         }
         @Override public void close() {
             synchronized (RepositorySnapshotManager.this) {
@@ -91,10 +99,15 @@ public final class RepositorySnapshotManager implements AutoCloseable {
             synchronized (this) { if (closed || current!=null && sha.equals(current.sha)) return; }
             long minute=TimeUnit.SECONDS.toNanos(60);
             byte[] bytes=downloader.download(sha,Math.min(end,System.nanoTime()+minute));
+            synchronized (this) { if (closed) return; }
             staging=Files.createTempDirectory("triage-snapshot-");
-            synchronized (this) { owned.add(staging); }
+            synchronized (this) { owned.put(staging,null); }
+            var identity=Files.readAttributes(staging,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
             restrict(staging);
-            var files=SafeTarExtractor.extract(new ByteArrayInputStream(bytes),staging,Math.min(end,System.nanoTime()+minute));
+            Path marker=Files.createFile(staging.resolve("owner-"+UUID.randomUUID()));
+            synchronized (this) { owned.put(staging,new Ownership(identity,marker)); }
+            Path source=Files.createDirectory(staging.resolve("source"));
+            var files=SafeTarExtractor.extract(new ByteArrayInputStream(bytes),source,Math.min(end,System.nanoTime()+minute));
             synchronized (this) {
                 if (closed || Thread.currentThread().isInterrupted() || System.nanoTime()-end>=0) return;
                 if (current!=null && current.readers==0) retired.add(current.root);
@@ -118,7 +131,17 @@ public final class RepositorySnapshotManager implements AutoCloseable {
         }
         for (Path root : pending) {
             try {
-                Files.walkFileTree(root,new SimpleFileVisitor<>() {
+                Ownership owner;
+                synchronized (this) { owner=owned.get(root); }
+                if (owner==null || !cleanupAllowed.test(root)) throw new IOException();
+                var original=owner.identity();
+                var actual=Files.readAttributes(root,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+                if (!actual.isDirectory() || !Files.isRegularFile(owner.marker(),LinkOption.NOFOLLOW_LINKS)
+                        || !original.creationTime().equals(actual.creationTime())
+                        || !Objects.equals(original.fileKey(),actual.fileKey())) throw new IOException();
+                // Never walk unrecognized siblings, even under a known generation.
+                Path source=root.resolve("source");
+                if (Files.isDirectory(source,LinkOption.NOFOLLOW_LINKS)) Files.walkFileTree(source,new SimpleFileVisitor<>() {
                     @Override public FileVisitResult visitFile(Path path,BasicFileAttributes attrs) throws IOException {
                         Files.delete(path);
                         return FileVisitResult.CONTINUE;
@@ -129,8 +152,10 @@ public final class RepositorySnapshotManager implements AutoCloseable {
                         return FileVisitResult.CONTINUE;
                     }
                 });
+                Files.delete(owner.marker());
+                Files.delete(root);
                 synchronized (this) { owned.remove(root); }
-            } catch (IOException failure) {
+            } catch (IOException | SecurityException failure) {
                 synchronized (this) { retired.add(root); }
                 LoggerFactory.getLogger(getClass()).warn("Snapshot cleanup deferred");
             }

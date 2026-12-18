@@ -80,15 +80,19 @@ public final class GeminiTransport implements AutoCloseable {
     private Response register(Interceptor.Chain chain) throws IOException {
         var inv = owner(chain);
         if (!inv.call.compareAndSet(null, chain.call())) throw new ProtocolException();
-        inv.run.check();
+        inv.checkPermit();
         if (inv.revoked.get()) throw new ProtocolException();
-        Response response = chain.proceed(chain.request());
+        Response response = null;
         try {
+            response = chain.proceed(chain.request());
             // Application interceptor sees decompressed bytes. Never let the SDK buffer an unbounded body.
             if (response.peekBody(MAX_BYTES + 1L).contentLength() > MAX_BYTES) throw new ProtocolException();
+            inv.bodyReceived = true;
             return response;
         } catch (IOException | RuntimeException error) {
-            response.close();
+            if (error instanceof IOException && !(error instanceof ProtocolException)
+                    && inv.deadlineCancelled.get() && chain.call().isCanceled()) inv.cancelledIo=true;
+            if (response!=null) response.close();
             throw error;
         }
     }
@@ -101,11 +105,10 @@ public final class GeminiTransport implements AutoCloseable {
             inv.over = true;
             throw new ProtocolException();
         }
-        inv.run.check();
+        inv.checkPermit();
         if (chain.call() != inv.call.get() || inv.revoked.get() || !inv.sent.compareAndSet(false, true)) {
             throw new ProtocolException();
         }
-        inv.run.check();
         Response response = chain.proceed(chain.request());
         inv.status = response.code();
         inv.retry = response.header("Retry-After");
@@ -125,7 +128,22 @@ public final class GeminiTransport implements AutoCloseable {
         final AtomicBoolean revoked = new AtomicBoolean();
         Integer status;
         String retry;
-        boolean over;
+        volatile boolean over;
+        volatile boolean bodyReceived, cancelledIo, expiredBeforeSend;
+
+        void checkPermit() {
+            run.job.check();
+            if (!sent.get() && (deadlineCancelled.get() || run.remaining()<=0)) {
+                expiredBeforeSend=true;
+                throw run.stop(RunLimit.Reason.DEADLINE);
+            }
+        }
+        final AtomicBoolean deadlineCancelled = new AtomicBoolean();
+
+        void expire() {
+            deadlineCancelled.set(true);
+            cancel();
+        }
 
         Invocation(RunContext run, int input) {
             this.run = run;
@@ -141,9 +159,10 @@ public final class GeminiTransport implements AutoCloseable {
         RuntimeException failure() {
             run.job.check();
             if (over) return new RunLimit(RunLimit.Reason.BUDGET,true);
-            run.check();
-            if (status == null || status >= 500 || status == 408) return new RetryableException();
-            if (status == 429) {
+            if (status != null && (status >= 500 || status == 408)) return new RetryableException();
+            if (status != null && (status == 401 || status == 403))
+                return new ProviderFailure(ProviderFailure.Kind.PROVIDER_AUTH);
+            if (status != null && status == 429) {
                 var now = Instant.now();
                 try {
                     if (retry != null) {
@@ -156,7 +175,11 @@ public final class GeminiTransport implements AutoCloseable {
                 }
                 return RateLimitedException.withoutGuidance(now);
             }
-            return status == 200 ? new ModelOutputException() : new FatalException();
+            if (expiredBeforeSend && !sent.get() && status==null) return run.stop(RunLimit.Reason.DEADLINE);
+            if (cancelledIo && !bodyReceived && (status == null || status == 200))
+                return run.stop(RunLimit.Reason.DEADLINE);
+            if (status == null) return new RetryableException();
+            return new ProviderFailure(ProviderFailure.Kind.PROVIDER_PROTOCOL);
         }
     }
 
@@ -170,7 +193,7 @@ public final class GeminiTransport implements AutoCloseable {
         var cancellation = run.job.cancellation();
         cancellation.register(abort);
         try {
-            var timeout = timer.schedule(abort, Math.max(0, run.remaining()), TimeUnit.NANOSECONDS);
+            var timeout = timer.schedule(invocation::expire, Math.max(0, run.remaining()), TimeUnit.NANOSECONDS);
             try {
                 active.set(invocation);
                 run.check();
@@ -178,9 +201,13 @@ public final class GeminiTransport implements AutoCloseable {
                 try {
                     response = model.call(prompt);
                 } catch (RuntimeException failure) {
+                    if (failure instanceof RunLimit limit && !invocation.sent.get() && !invocation.over)
+                        throw limit;
                     throw invocation.failure();
                 }
                 run.job.check();
+                if (response==null && (invocation.status==null || invocation.status==200))
+                    throw new ProviderFailure(ProviderFailure.Kind.PROVIDER_PROTOCOL);
                 if (!invocation.sent.get() || invocation.status == null || invocation.status != 200) {
                     throw invocation.failure();
                 }

@@ -29,7 +29,7 @@ class M6AgentTests {
         when(handle.sha()).thenReturn(SHA);
         when(handle.search(eq("Parse"),eq("src"),any())).thenReturn(List.of(
                 new CodeIndex.Hit("src/A.java",1,2,"Parse <attack>\nghp_synthetic"),
-                new CodeIndex.Hit("src/A.java",8,10,"Parse again")));
+                new CodeIndex.Hit("src/A.java",8,10,"Parse again\na\nb")));
         when(github.searchIssues(anyString(),anyBoolean())).thenReturn(new GithubResponses.Search(List.of(),false));
         var issue=request(SimilarIssues.NAME,ARGS);
         var code=request(SearchCode.NAME,QUERY);
@@ -54,8 +54,9 @@ class M6AgentTests {
     }
 
     @Test void unavailableCannotDispatchAgain() {
-        assertThatThrownBy(()->loop(p->response(request(SearchCode.NAME,QUERY),12),github)
-                .execute(ctx,prompts())).isInstanceOf(ModelOutputException.class);
+        assertThat(loop(p->response(request(SearchCode.NAME,QUERY),12),github)
+                .execute(ctx,prompts()).fallback()).isTrue();
+        verify(journal,times(3)).reserve(any());
         verify(journal).tool(argThat(t->!t.success() && t.error().equals("CODE_UNAVAILABLE")));
         assertThat(ctx.snippets).isEmpty();
     }
@@ -155,5 +156,182 @@ class M6AgentTests {
         assertThat(result.duplicateOfIssue()).isNull();
         assertThat(result.needsHumanTriage()).isTrue();
         assertThat(result.draftComment()).doesNotContain("@","/close","img","evil","ghp_","Fake","999","fixture-private","https:");
+    }
+
+    @ParameterizedTest @ValueSource(strings={"issue (999)","issue: 999","issue 2-999","issue (2)999","issue 2,999","issue number 999","issue\n999",
+            "issue\uFF1A\u200b999","1) start","1. start","(abcdef1)","(abc1234567),","issue (999",
+            "\uff20team/group:","#999","ghp_\u200bsynthetic!"})
+    void ambiguousOrActiveLines(String attack) {
+        var validator=new OutputValidator(ctx,"org/project",REDACT);
+        var sanitizer=new DraftSanitizer("org/project",REDACT::clean);
+        ctx.evidence.add(2);
+        var text=sanitizer.sanitize("Safe.\n"+attack,validator);
+        assertThat(text).isIn("Safe.","Safe.\nREDACTED!");
+        assertThat(sanitizer.sanitize(text,validator)).isEqualTo(text);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"issue 1234,","issue (1234)","org/project#1234","issue\nnumber 1234",
+            "https://github.com/org/project/issues/1234","src/A:1234"})
+    void clippingNeverChangesReference(String ref) {
+        ctx.evidence.addAll(List.of(12,1234));
+        when(handle.sha()).thenReturn(SHA);
+        ctx.snippets.add(new SearchCode.Snippet(SHA,"src/A",12,12,"x"));
+        ctx.snippets.add(new SearchCode.Snippet(SHA,"src/A",1234,1234,"y"));
+        var raw=new TriageResult(List.of(),null,"x".repeat(591)+" "+ref,"Reason","Please clarify.",
+                TriageResult.Confidence.LOW,false,List.of());
+        assertThat(new OutputValidator(ctx,"org/project",REDACT).validate(raw,Set.of(),List.of()).summary())
+                .isEqualTo("x".repeat(591));
+    }
+
+    @Test void multilineRedactionOmitsUnmappableSource() throws IOException {
+        when(handle.sha()).thenReturn(SHA);
+        when(handle.search(any(),any(),any())).thenReturn(List.of(
+                new CodeIndex.Hit("src/a",1,3,"Bearer\nsynthetic\nParse"),
+                new CodeIndex.Hit("src/a",8,9,"Parse\n")));
+        var result=new SearchCode().dispatch(ctx,request(SearchCode.NAME,QUERY).getToolCalls().getFirst(),REDACT);
+        assertThat(result).doesNotContain("synthetic","Bearer").contains(SHA);
+        assertThat(ctx.snippets).containsExactly(new SearchCode.Snippet(SHA,"src/a",8,9,"Parse\n"));
+    }
+
+    @Test void twoToolsAndOnlyOneRepair() {
+        when(github.searchIssues(anyString(),anyBoolean())).thenReturn(new GithubResponses.Search(List.of(),false));
+        var result=loop(p->response(switch(turns.incrementAndGet()) {
+            case 1 -> request(SimilarIssues.NAME,ARGS);
+            case 2 -> request(SearchCode.NAME,QUERY);
+            case 3,4 -> request("invalid",ARGS);
+            default -> throw new AssertionError();
+        },12),github).execute(ctx,prompts());
+        assertThat(result.fallback()).isTrue();
+        assertThat(turns).hasValue(4);
+        verify(journal,times(2)).tool(any());
+    }
+
+    @ParameterizedTest @ValueSource(strings={"SAFETY","UNSUPPORTED","MAX_TOKENS","multiple","null","missing"})
+    void protocolOutsideContentBoundary(String type) {
+        var agent=loop(p->{
+            if(turns.incrementAndGet()>1) return response(new AssistantMessage(RESULT),12);
+            if(type.equals("null")) return null;
+            var good=response(new AssistantMessage(RESULT),12);
+            var item=good.getResult();
+            if(type.equals("multiple")) return new org.springframework.ai.chat.model.ChatResponse(List.of(item,item),good.getMetadata());
+            if(type.equals("missing")) return new org.springframework.ai.chat.model.ChatResponse(List.of(),good.getMetadata());
+            var finish=org.springframework.ai.chat.metadata.ChatGenerationMetadata.builder().finishReason(type).build();
+            return new org.springframework.ai.chat.model.ChatResponse(List.of(
+                    new org.springframework.ai.chat.model.Generation(item.getOutput(),finish)),good.getMetadata());
+        },github);
+        if (type.equals("MAX_TOKENS")) {
+            assertThat(agent.execute(ctx,prompts()).fallback()).isFalse();
+            assertThat(turns).hasValue(2);
+        } else {
+            assertThatThrownBy(()->agent.execute(ctx,prompts())).isInstanceOf(ProviderFailure.class);
+            assertThat(turns).hasValue(1);
+        }
+        verify(journal,never()).tool(any());
+    }
+
+    @Test void delayedReservationOwnsNotSent() {
+        var clock=new java.util.concurrent.atomic.AtomicLong();
+        var run=new RunContext(UUID.randomUUID(),job(),LIMITS,PRICE,journal,null,null,clock::get);
+        doAnswer(i->{ clock.set(61_000_000_000L); return null; }).when(journal).reserve(any());
+        assertThatThrownBy(()->loop(p->{throw new AssertionError();},github).execute(run,prompts()))
+                .isInstanceOfSatisfying(RunLimit.class,e->assertThat(e.reason()).isEqualTo("DEADLINE"));
+        verify(journal).reconcile(any(),argThat(o->o.disposition().equals("NOT_SENT") && o.cost().signum()>0));
+    }
+
+    @ParameterizedTest @ValueSource(strings={"database","null","usage","overrun","valid","lease"})
+    void precedenceAfterDeadline(String caseName) {
+        var clock=new java.util.concurrent.atomic.AtomicLong();
+        var run=new RunContext(UUID.randomUUID(),job(),LIMITS,PRICE,journal,null,null,clock::get);
+        if (caseName.equals("database")) doThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"))
+                .when(journal).reconcile(any(),any());
+        var failure=catchThrowable(()->loop(p->{
+            clock.set(61_000_000_000L);
+            if(caseName.equals("lease")) run.job.cancellation().cancel();
+            return caseName.equals("null")?null:response(new AssistantMessage(RESULT),
+                    caseName.equals("usage")?-1:caseName.equals("overrun")?99999:12);
+        },github).execute(run,prompts()));
+        switch(caseName) {
+            case "null" -> assertThat(failure).isInstanceOf(ProviderFailure.class);
+            case "database" -> assertThat(failure).isInstanceOf(org.springframework.dao.DataAccessException.class);
+            case "lease" -> {
+                assertThat(failure).isInstanceOf(LostLeaseException.class);
+                verify(journal,never()).reconcile(any(),any());
+            }
+            default -> assertThat(failure).isInstanceOfSatisfying(RunLimit.class,
+                    e->assertThat(e.integrityFailure()).isEqualTo(!caseName.equals("valid")));
+        }
+    }
+
+    @ParameterizedTest @ValueSource(ints={401,403,429,500,408,400})
+    void knownStatusBeatsCancellation(int status) {
+        var inv=new GeminiTransport.Invocation(ctx,1234);
+        inv.status=status;
+        inv.expire();
+        inv.cancelledIo=true;
+        Class<?> expected=switch(status) {
+            case 429 -> RateLimitedException.class;
+            case 408,500 -> RetryableException.class;
+            default -> ProviderFailure.class;
+        };
+        assertThat(inv.failure()).isInstanceOf(expected);
+    }
+
+    @Test void affordabilityReservesWorstAllowedHistory() {
+        assertThat(ctx.canCollectAndAnswer(11000,10000)).isFalse();
+        assertThat(ctx.canCollectAndAnswer(6000,5000)).isTrue();
+        int cap=ctx.availableBytes();
+        assertThat(cap).isBetween(64,4095);
+        ctx.reserve(6000);
+        long base=5000+RunContext.ARGUMENT+RunContext.TEXT+RunContext.ID+RunContext.METADATA+RunContext.ENVELOPE;
+        assertThatThrownBy(()->ctx.reserve(base+2L*(cap+1)+2)).isInstanceOf(RunLimit.class);
+        ctx.reserve(base+2L*cap+2);
+    }
+
+    @ParameterizedTest @ValueSource(strings={" ","\n","bad\u0001id","\ud800"})
+    void invalidCorrelationCannotDispatch(String id) {
+        var bad=AssistantMessage.builder().content("").toolCalls(List.of(
+                new AssistantMessage.ToolCall(id,"function",SimilarIssues.NAME,ARGS))).build();
+        var result=loop(p->response(turns.incrementAndGet()==1?bad:new AssistantMessage(RESULT),12),github)
+                .execute(ctx,prompts());
+        assertThat(result.fallback()).isFalse();
+        assertThat(turns).hasValue(2);
+        verifyNoInteractions(github);
+        verify(journal,never()).tool(any());
+    }
+
+    @Test void expiredClockWithoutCancellationIsNotProviderFailureEvidence() {
+        var time=new java.util.concurrent.atomic.AtomicLong();
+        var run=new RunContext(UUID.randomUUID(),job(),LIMITS,PRICE,journal,null,null,time::get);
+        var inv=new GeminiTransport.Invocation(run,4000);
+        time.set(61_000_000_000L);
+        assertThat(inv.failure()).isInstanceOf(RetryableException.class);
+        inv.status=200;
+        assertThat(inv.failure()).isInstanceOf(ProviderFailure.class);
+        inv.expire();
+        assertThat(inv.failure()).isInstanceOf(ProviderFailure.class);
+    }
+
+    @Test void deadlineReconciliationFailureCannotBecomeFallback() {
+        var time=new java.util.concurrent.atomic.AtomicLong();
+        var run=new RunContext(UUID.randomUUID(),job(),LIMITS,PRICE,journal,null,null,time::get);
+        doAnswer(i->{time.set(61_000_000_000L);return null;}).when(journal).reserve(any());
+        doThrow(new IllegalStateException()).when(journal).reconcile(any(),any());
+        assertThatThrownBy(()->loop(p->{throw new AssertionError();},github).execute(run,prompts()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test void accountingOutranksFailedReconciliation() {
+        doThrow(new IllegalStateException()).when(journal).reconcile(any(),any());
+        assertThatThrownBy(()->loop(p->response(new AssistantMessage("bad"),-1),github).execute(ctx,prompts()))
+                .isInstanceOfSatisfying(RunLimit.class,e->assertThat(e.integrityFailure()).isTrue());
+    }
+
+    @Test void localSearchTimeoutCannotAuthorizeCitations() throws IOException {
+        when(handle.sha()).thenReturn(SHA);
+        when(handle.search(any(),any(),any())).thenThrow(new CodeIndex.Expired());
+        assertThat(new SearchCode().dispatch(ctx,request(SearchCode.NAME,QUERY).getToolCalls().getFirst(),REDACT))
+                .contains("unavailable");
+        assertThat(ctx.snippets).isEmpty();
+        verify(journal).tool(argThat(step->!step.success() && step.error().equals("CODE_TIMEOUT")));
     }
 }

@@ -159,14 +159,38 @@ class WebhookIngestionIT {
 
     @Test
     void expiryUsesDatabaseTimeAndDoesNotExpireDeliveryIdentity() throws Exception {
-        expect("original", "issues", ISSUE, 202, "enqueued");
-        jdbc.update("UPDATE triage_jobs SET status='SUCCEEDED'");
-        jdbc.update("UPDATE webhook_deliveries SET received_at=statement_timestamp()-interval '9 minutes'");
+        seedCompletedDelivery("original", ISSUE, 9);
         expect("early", "issues", ISSUE, 202, "replay_suspected");
-        jdbc.update("UPDATE webhook_deliveries SET received_at=statement_timestamp()-interval '10 minutes'");
-        expect("original", "issues", ISSUE, 202, "duplicate_delivery");
-        expect("late", "issues", ISSUE, 202, "enqueued");
-        counts(2, 2);
+
+        String old = ISSUE.replace("789Z", "790Z");
+        seedCompletedDelivery("expired", old, 10);
+        expect("expired", "issues", old, 202, "duplicate_delivery");
+        expect("late", "issues", old, 202, "enqueued");
+        counts(3, 3);
+    }
+
+    private void seedCompletedDelivery(String id, String payload, int minutes) throws Exception {
+        var issue = IssueEvent.parse(bytes(payload)).orElseThrow();
+        String repo = "Test-Fixtures/Triage-Fixture";
+        String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes(payload)));
+        // V10 freezes received_at at insertion. EnqueueService explicitly supplies the current time.
+        assertThat(jdbc.update("""
+                WITH delivery AS (
+                    INSERT INTO webhook_deliveries
+                        (delivery_id, event_type, action, repo_full_name, issue_number, payload_hash, payload_json, received_at)
+                    VALUES (?, 'issues', ?, ?, ?, ?, ?::jsonb, statement_timestamp() - make_interval(mins => ?))
+                    RETURNING id
+                )
+                INSERT INTO triage_jobs (delivery_id, idempotency_key, issue_updated_at, max_attempts, status)
+                SELECT id, ?, ?, 7, 'SUCCEEDED' FROM delivery
+                """, id, issue.action(), repo, issue.number(), hash, payload, minutes,
+                IngestionKeys.job(repo, issue.number(), issue.action(), issue.updatedAt()),
+                java.sql.Timestamp.from(issue.updatedAt()))).isOne();
+        assertThat(jdbc.queryForList("""
+                SELECT statement_timestamp() - received_at >= make_interval(mins => ?)
+                   AND statement_timestamp() - received_at < make_interval(mins => ?)
+                FROM webhook_deliveries WHERE payload_hash = ?
+                """, Boolean.class, minutes, minutes + 1, hash)).containsExactly(true);
     }
 
     @Test

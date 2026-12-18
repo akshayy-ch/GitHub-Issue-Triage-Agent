@@ -34,6 +34,26 @@ public final class RunContext {
     private long observedInput, observedOutput;
     private BigDecimal spent = BigDecimal.ZERO;
 
+    private final java.util.EnumMap<Stage,ValidatedResult.Note> rejections=new java.util.EnumMap<>(Stage.class);
+    enum Stage { ANSWER, REPAIR }
+
+    void reject(Stage stage,int turn,ModelOutputException.Reason reason) {
+        if (turn<1 || turn>6) throw new IllegalStateException();
+        rejections.putIfAbsent(stage,new ValidatedResult.Note(stage.name(),reason.name()+"_T"+turn));
+        org.slf4j.LoggerFactory.getLogger(RunContext.class).info(
+                "Rejected model content run={} stage={} turn={} reason={}",runId,stage,turn,reason);
+    }
+
+    public java.util.List<ValidatedResult.Note> notesFor(ValidatedResult result) {
+        var notes=new java.util.ArrayList<ValidatedResult.Note>();
+        if (result.fallback()) notes.addAll(result.notes());
+        notes.addAll(rejections.values());
+        if (!result.fallback()) notes.addAll(result.notes());
+        return notes.stream().limit(64).toList();
+    }
+    long nanoTime() { return clock.getAsLong(); }
+    int chargedToolBytes() { return resultBytes; }
+
     public RunContext(UUID runId, JobContext job, AgentProperties limits, Pricing pricing, RunJournal journal) {
         this(runId,job,limits,pricing,journal,null,null);
     }

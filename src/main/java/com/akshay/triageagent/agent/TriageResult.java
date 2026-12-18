@@ -28,17 +28,21 @@ public record TriageResult(List<String> labels, Integer duplicateOfIssue, String
         }
         var refs = new ArrayList<Evidence>();
         for (var item : evidence) {
-            Json.exact(item, "type", "ref", "lineStart", "lineEnd");
-            String type=Json.string(item.get("type"),5);
-            if (!type.equals("ISSUE") && !type.equals("CODE")) throw new ModelOutputException();
-            String ref=Json.string(item.get("ref"),type.equals("ISSUE")?10:240);
-            refs.add(new Evidence(type,ref,line(item.get("lineStart")),line(item.get("lineEnd"))));
+            try {
+                Json.exact(item, "type", "ref", "lineStart", "lineEnd");
+                String type=Json.string(item.get("type"),5);
+                if (!type.equals("ISSUE") && !type.equals("CODE")) throw new ModelOutputException();
+                String ref=Json.string(item.get("ref"),type.equals("ISSUE")?10:240);
+                refs.add(new Evidence(type,ref,line(item.get("lineStart")),line(item.get("lineEnd"))));
+            } catch (ModelOutputException invalid) {
+                throw new ModelOutputException(ModelOutputException.Reason.EVIDENCE_SHAPE);
+            }
         }
         Confidence confidence;
         try {
             confidence = Confidence.valueOf(Json.string(root.get("confidence"), 8));
-        } catch (IllegalArgumentException ignored) {
-            throw new ModelOutputException();
+        } catch (IllegalArgumentException | ModelOutputException ignored) {
+            throw new ModelOutputException(ModelOutputException.Reason.CONFIDENCE_INVALID);
         }
         return new TriageResult(List.copyOf(chosen), number,
                 Json.string(root.get("summary"),1500),Json.string(root.get("rationale"),1500),

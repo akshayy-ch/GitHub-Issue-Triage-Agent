@@ -54,7 +54,7 @@ final class ProposalStager {
             try { run.check(); }
             catch (RunLimit deadline) { result=ValidatedResult.human(deadline.reason()); }
         }
-        var notes=new java.util.ArrayList<>(result.notes());
+        var notes=new java.util.ArrayList<>(run.notesFor(result));
         if (stale) notes.addFirst(new ValidatedResult.Note("order","OLDER_EVENT"));
         if (history.stream().anyMatch(p -> "APPROVED".equals(p.status())))
             notes.addFirst(new ValidatedResult.Note("order","APPROVED_WORK_EXISTS"));

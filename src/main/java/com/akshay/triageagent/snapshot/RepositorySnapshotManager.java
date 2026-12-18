@@ -19,6 +19,10 @@ public final class RepositorySnapshotManager implements AutoCloseable {
     private final Map<Path,Ownership> owned=new HashMap<>();
     private final java.util.function.Predicate<Path> cleanupAllowed;
     private final Set<Path> retired=new HashSet<>();
+    enum State { INITIALIZING, AVAILABLE, FAILED_NO_SNAPSHOT, RETAINED_PREVIOUS }
+    private State state=State.INITIALIZING;
+    synchronized State state() { return state; }
+
     private Snapshot current;
     private boolean closed;
 
@@ -33,7 +37,10 @@ public final class RepositorySnapshotManager implements AutoCloseable {
         this.downloader=downloader;
     }
 
-    public void start() { timer.scheduleAtFixedRate(this::refresh,0,1,TimeUnit.HOURS); }
+    public void start() {
+        LoggerFactory.getLogger(getClass()).info("Snapshot refresh state={}",state());
+        timer.scheduleAtFixedRate(this::refresh,0,1,TimeUnit.HOURS);
+    }
 
     private static final class Snapshot {
         final String sha;
@@ -90,13 +97,21 @@ public final class RepositorySnapshotManager implements AutoCloseable {
 
     void refresh() {
         if (!busy.compareAndSet(false,true)) return;
+        long started=System.nanoTime();
+        boolean available=false, published=false;
         Path staging=null;
         try {
             long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(150);
             cleanup();
             synchronized (this) { if (closed || owned.size()>=3) return; }
             String sha=reader.defaultRevision();
-            synchronized (this) { if (closed || current!=null && sha.equals(current.sha)) return; }
+            synchronized (this) {
+                if (closed) return;
+                if (current!=null && sha.equals(current.sha)) {
+                    available=true;
+                    return;
+                }
+            }
             long minute=TimeUnit.SECONDS.toNanos(60);
             byte[] bytes=downloader.download(sha,Math.min(end,System.nanoTime()+minute));
             synchronized (this) { if (closed) return; }
@@ -113,11 +128,23 @@ public final class RepositorySnapshotManager implements AutoCloseable {
                 if (current!=null && current.readers==0) retired.add(current.root);
                 current=new Snapshot(sha,staging,files);
                 staging=null;
+                state=State.AVAILABLE;
+                published=true;
+                available=true;
             }
         } catch (IOException | RuntimeException failure) {
-            LoggerFactory.getLogger(getClass()).warn("Snapshot refresh unavailable");
+            // Exclude exception details, including paths and redirect URLs.
         } finally {
-            synchronized (this) { if (staging!=null) retired.add(staging); }
+            State outcome;
+            synchronized (this) {
+                if (staging!=null) retired.add(staging);
+                state=available ? State.AVAILABLE : current==null ? State.FAILED_NO_SNAPSHOT : State.RETAINED_PREVIOUS;
+                outcome=state;
+            }
+            long millis=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);
+            var log=LoggerFactory.getLogger(getClass());
+            (available ? log.atInfo() : log.atWarn()).log("Snapshot refresh state={} durationMs={} published={}",
+                    outcome,millis,available && published);
             cleanup();
             busy.set(false);
         }

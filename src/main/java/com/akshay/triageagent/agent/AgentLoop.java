@@ -1,5 +1,6 @@
 package com.akshay.triageagent.agent;
 
+import static com.akshay.triageagent.agent.ModelOutputException.Reason.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -54,7 +55,7 @@ public final class AgentLoop {
         List<Message> history = new ArrayList<>();
         history.add(new SystemMessage(prompts.system()));
         history.add(new UserMessage(prompts.user()));
-        long bytes = Json.bytes(prompts.system()) + Json.bytes(prompts.user()) + 1024;
+        long bytes = Json.bytes(prompts.system()) + Json.bytes(prompts.user()) + 1024 + Prompts.modeBytes();
         for (int i = 0; i < run.limits.maxModelTurns(); i++) {
             run.check();
             boolean issues=!issuesUsed && run.remaining()>=TimeUnit.SECONDS.toNanos(20);
@@ -71,6 +72,7 @@ public final class AgentLoop {
             else if (issues && source) options.toolCallbacks(search,code);
             else if (issues) options.toolCallbacks(search);
             else options.toolCallbacks(code);
+            history.set(0,new SystemMessage(prompts.system()+Prompts.mode(finalOnly,state==State.REPAIR_ONLY)));
             var request = new Prompt(List.copyOf(history), options.build());
             var reservation = run.reserve(finalOnly ? bytes : requestBytes);
             var invocation = new GeminiTransport.Invocation(run, reservation.input());
@@ -82,6 +84,9 @@ public final class AgentLoop {
                 run.check();
                 response = model.apply(request, invocation);
                 checkEnvelope(response);
+                if (invocation.status!=null && !invocation.wire.matchesCalls(
+                        response.getResult().getOutput().getToolCalls().size()))
+                    throw new ProviderFailure(ProviderFailure.Kind.PROVIDER_PROTOCOL);
             } catch (LostLeaseException revoked) {
                 lost=true;
                 throw revoked;
@@ -111,7 +116,7 @@ public final class AgentLoop {
             AssistantMessage.ToolCall call;
             int historyGrowth;
             try {
-                if ("MAX_TOKENS".equals(finish)) throw new ModelOutputException();
+                if ("MAX_TOKENS".equals(finish)) throw new ModelOutputException(FINISH_LIMIT);
                 if (!assistant.hasToolCalls()) {
                     var result=new OutputValidator(run,run.repository,redactor)
                             .validate(TriageResult.parse(assistant.getText()),prompts.allowed(),groups);
@@ -119,30 +124,36 @@ public final class AgentLoop {
                     state=State.TERMINAL;
                     return result;
                 }
-                if (finalOnly || assistant.getToolCalls().size()!=1) throw new ModelOutputException();
+                if (finalOnly) throw new ModelOutputException(CALL_FORBIDDEN);
+                if (assistant.getToolCalls().size()!=1) throw new ModelOutputException(CALL_COUNT);
                 call=assistant.getToolCalls().getFirst();
-                if (call==null || call.id()!=null && (call.id().length()>256 || call.id().isBlank()
-                        || call.id().codePoints().anyMatch(Character::isISOControl)
-                        || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(call.id())))
-                    throw new ModelOutputException();
-                if (issues && SimilarIssues.NAME.equals(call.name())) {
-                    dispatch=search.prepare(run,call);
-                } else if (source && SearchCode.NAME.equals(call.name())) {
-                    dispatch=code.prepare(run,call,redactor);
-                } else throw new ModelOutputException();
+                if (call==null || !invocation.wire.validId(call.id())) throw new ModelOutputException(ID_INVALID);
+                boolean similar=SimilarIssues.NAME.equals(call.name());
+                if (!similar && !SearchCode.NAME.equals(call.name())) throw new ModelOutputException(TOOL_UNKNOWN);
+                if (similar ? !issues : !source) throw new ModelOutputException(TOOL_UNAVAILABLE);
+                if (!"function".equals(call.type())) throw new ModelOutputException(TOOL_TYPE);
+                try {
+                    dispatch=similar ? search.prepare(run,call) : code.prepare(run,call,redactor);
+                } catch (ModelOutputException invalid) {
+                    throw new ModelOutputException(TOOL_ARGUMENTS);
+                }
                 int args=Json.bytes(Json.encode(call.arguments()));
                 int id=Json.bytes(Json.encode(call.id()));
                 int content=Json.bytes(Json.encode(assistant.getText()));
                 int meta=Json.bytes(Json.encode(assistant.getMetadata()));
-                if (args>RunContext.ARGUMENT || id>RunContext.ID || content>RunContext.TEXT || meta>RunContext.METADATA)
+                int replayBytes=Math.max(invocation.wire.bytes,args+id+content+meta)+id;
+                if (replayBytes>RunContext.ARGUMENT+RunContext.ID+RunContext.TEXT+RunContext.METADATA
+                        || args>RunContext.ARGUMENT || id>RunContext.ID || content>RunContext.TEXT || meta>RunContext.METADATA)
                     throw run.stop(RunLimit.Reason.BUDGET);
-                historyGrowth=args+id+content+meta+RunContext.ENVELOPE;
+                historyGrowth=replayBytes+RunContext.ENVELOPE;
             } catch (ModelOutputException rejected) {
                 run.check();
+                run.reject(state==State.REPAIR_ONLY ? RunContext.Stage.REPAIR : RunContext.Stage.ANSWER,
+                        reservation.turn(),rejected.reason);
                 if (state==State.REPAIR_ONLY || i+1==run.limits.maxModelTurns())
                     return ValidatedResult.human(state==State.REPAIR_ONLY?"INVALID_REPAIR":"INVALID_ANSWER");
                 state=State.REPAIR_ONLY;
-                String reason="INVALID_ANSWER: Return corrected JSON with grounded evidence and nonblank safe prose.";
+                String reason=Prompts.repair(rejected.reason);
                 history.add(new UserMessage(reason));
                 bytes+=Json.bytes(reason)+256;
                 continue;

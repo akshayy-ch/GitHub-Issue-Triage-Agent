@@ -25,11 +25,13 @@ public final class Json {
     }
 
     static JsonNode parse(String value, int limit) {
-        if (value == null || value.length() > limit || bytes(value) > limit) throw new ModelOutputException();
+        if (value == null) throw new ModelOutputException(ModelOutputException.Reason.ANSWER_JSON);
+        if (value.length() > limit || bytes(value) > limit)
+            throw new ModelOutputException(ModelOutputException.Reason.ANSWER_SIZE);
         try {
             return MAPPER.readTree(value);
         } catch (JacksonException ignored) {
-            throw new ModelOutputException();
+            throw new ModelOutputException(ModelOutputException.Reason.ANSWER_JSON);
         }
     }
 

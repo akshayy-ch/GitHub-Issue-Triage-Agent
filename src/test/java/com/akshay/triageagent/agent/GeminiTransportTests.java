@@ -108,6 +108,167 @@ class GeminiTransportTests {
                 .anyMatch(s -> s.contains(opaque) && s.contains("functionResponse"))).isTrue();
     }
 
+    private static Map<String,Object> function(String name, String id, Object args) {
+        var call=new LinkedHashMap<String,Object>();
+        call.put("name",name);
+        if (id!=null) call.put("id",id);
+        if (args!=null) call.put("args",args);
+        return Map.of("functionCall",call);
+    }
+
+    private void exchanges(List<?> parts) {
+        String first=BODY.replace(Json.encode(List.of(Map.of("text",RESULT))),Json.encode(parts));
+        SERVER.stubFor(post(PATH).inScenario("native").whenScenarioStateIs("Started")
+                .willReturn(okJson(first)).willSetStateTo("finish"));
+        SERVER.stubFor(post(PATH).inScenario("native").whenScenarioStateIs("finish").willReturn(okJson(BODY)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"absent","valid","empty","space","control","long","missingArgs","emptyArgs",
+            "badArgs","nullId","parallel","parallelAbsent","reasoning","signature","opaque","large"})
+    void nativeBoundary(String scenario) {
+        String id=switch(scenario) {
+            case "absent","parallelAbsent" -> null;
+            case "empty" -> "";
+            case "space" -> " ";
+            case "control" -> "a\u0001b";
+            case "long" -> "x".repeat(257);
+            default -> "native-id";
+        };
+        Object args=switch(scenario) {
+            case "missingArgs" -> null;
+            case "emptyArgs" -> Map.of();
+            case "badArgs" -> Map.of("query",false);
+            case "absent" -> Map.of("query","Parse");
+            default -> Map.of("query","Parse","pathPrefix","");
+        };
+        var call=function("searchCode",id,args);
+        List<?> parts=switch(scenario) {
+            case "parallel","parallelAbsent" -> List.of(call,call);
+            case "nullId" -> List.of(Map.of("functionCall",Json.parse(
+                    "{\"name\":\"searchCode\",\"id\":null,\"args\":{\"query\":\"Parse\"}}",2048)));
+            case "reasoning","large" -> List.of(Map.of("thought",true,"text",
+                    scenario.equals("large")?"x".repeat(12000):"consider"),call);
+            case "signature" -> List.of(Map.of("thoughtSignature","YWJj"),call);
+            case "opaque" -> List.of(Map.of("executableCode",Map.of("language","PYTHON","code","fixture")),call);
+            default -> List.of(Map.of("text","checking"),call);
+        };
+        exchanges(parts);
+        if (Set.of("large","opaque","nullId").contains(scenario)) {
+            var failure=assertThatThrownBy(()->invoke(context(job,60000)));
+            if (scenario.equals("large")) {
+                failure.isInstanceOfSatisfying(RunLimit.class,limit->assertThat(limit.reason()).isEqualTo("BUDGET"));
+            } else {
+                failure.isInstanceOfSatisfying(ProviderFailure.class,error->
+                        assertThat(error.kind()).isEqualTo(ProviderFailure.Kind.PROVIDER_PROTOCOL));
+            }
+            verify(journal).reconcile(any(),any());
+            receipts(1);
+            verify(journal,never()).tool(any());
+            return;
+        }
+        var result=invoke(context(job,60000));
+        receipts(2);
+        var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
+        if (!Set.of("valid","reasoning","signature","absent").contains(scenario)) {
+            verify(journal,never()).tool(any());
+            assertThat(contents.size()).isEqualTo(2);
+            assertThat(contents.get(1).get("role").asString()).isEqualTo("user");
+            var request=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000);
+            assertThat(request.has("tools")).isFalse();
+            assertThat(request.get("generationConfig").get("responseMimeType").asString()).isEqualTo("application/json");
+            assertThat(result.fallback()).isFalse();
+            return;
+        }
+        verify(journal).tool(argThat(step->step.error().equals("CODE_UNAVAILABLE")));
+        assertThat(result.fallback()).isFalse();
+        assertThat(contents.get(0).get("role").asString()).isEqualTo("user");
+        assertThat(contents.get(1).get("role").asString()).isEqualTo("model");
+        var replay=contents.get(1).get("parts");
+        if (scenario.equals("signature")) parts=List.of(Map.of("thoughtSignature","YWJj","text",""),call);
+        assertThat(replay).isEqualTo(Json.parse(Json.encode(parts),20000));
+        assertThat(contents.get(2).get("role").asString()).isEqualTo("user");
+        var reply=contents.get(2).get("parts").get(0).get("functionResponse");
+        assertThat(reply.get("name").asString()).isEqualTo("searchCode");
+        if (id==null) assertThat(reply.has("id")).isFalse();
+        else assertThat(reply.get("id").asString()).isEqualTo(id);
+        assertThat(reply.get("response").get("error").asString()).isEqualTo("code search unavailable");
+    }
+
+    @Test void nativeObjectAndSignature() {
+        var reader=mock(GithubReader.class);
+        when(reader.searchIssues(anyString(),eq(false))).thenReturn(
+                new com.akshay.triageagent.github.GithubResponses.Search(List.of(),false));
+        var part=new HashMap<>(function(SimilarIssues.NAME,"one",Json.parse(ARGS,2048)));
+        part.put("thoughtSignature","YWJj");
+        exchanges(List.of(part));
+        new AgentLoop(transport,reader,REDACT).execute(context(job,60000),prompts());
+        receipts(2);
+        var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
+        assertThat(contents.get(1).get("parts").get(0)).isEqualTo(Json.parse(Json.encode(part),2048));
+        var reply=contents.get(2).get("parts").get(0).get("functionResponse");
+        assertThat(reply.get("name").asString()).isEqualTo(SimilarIssues.NAME);
+        assertThat(reply.get("id").asString()).isEqualTo("one");
+        assertThat(reply.get("response").get("hits")).isEqualTo(Json.parse("[]",10));
+    }
+    @Test void nativeArrayResponse() throws Exception {
+        var handle=mock(com.akshay.triageagent.snapshot.RepositorySnapshotManager.Handle.class);
+        when(handle.sha()).thenReturn("a".repeat(40));
+        when(handle.search(eq("Parse"),eq(""),any())).thenReturn(List.of(
+                new com.akshay.triageagent.snapshot.CodeIndex.Hit("A.java",1,1,"Parse")));
+        var run=new RunContext(UUID.randomUUID(),job,LIMITS,PRICE,journal,handle,"org/project");
+        exchanges(List.of(function(SearchCode.NAME,"code",Map.of("query","Parse"))));
+        invoke(run);
+        receipts(2);
+        var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
+        var reply=contents.get(2).get("parts").get(0).get("functionResponse");
+        assertThat(reply.get("id").asString()).isEqualTo("code");
+        assertThat(run.snippets).hasSize(1);
+        assertThat(reply.get("response").get("result")).isEqualTo(Json.parse(Json.encode(run.snippets),4096));
+    }
+    @Test void pairedHistoryCannotCrossCorrelate() {
+        var reader=mock(GithubReader.class);
+        when(reader.searchIssues(anyString(),eq(false))).thenReturn(
+                new com.akshay.triageagent.github.GithubResponses.Search(List.of(),false));
+        var first=function(SimilarIssues.NAME,"first",Json.parse(ARGS,2048));
+        var second=function(SearchCode.NAME,"second",Map.of("query","Parse"));
+        String text=Json.encode(Map.of("text",RESULT));
+        SERVER.stubFor(post(PATH).inScenario("pair").whenScenarioStateIs("Started")
+                .willReturn(okJson(BODY.replace(text,Json.encode(first)))).willSetStateTo("second"));
+        SERVER.stubFor(post(PATH).inScenario("pair").whenScenarioStateIs("second")
+                .willReturn(okJson(BODY.replace(text,Json.encode(second)))).willSetStateTo("last"));
+        SERVER.stubFor(post(PATH).inScenario("pair").whenScenarioStateIs("last").willReturn(okJson(BODY)));
+        new AgentLoop(transport,reader,REDACT).execute(context(job,60000),prompts());
+        receipts(3);
+        var contents=Json.parse(SERVER.getAllServeEvents().getFirst().getRequest().getBodyAsString(),30000).get("contents");
+        assertThat(contents.size()).isEqualTo(5);
+        for (int index : List.of(1,3)) {
+            var model=contents.get(index);
+            var user=contents.get(index+1);
+            assertThat(model.get("role").asString()).isEqualTo("model");
+            assertThat(user.get("role").asString()).isEqualTo("user");
+            var call=model.get("parts").get(0).get("functionCall");
+            var reply=user.get("parts").get(0).get("functionResponse");
+            assertThat(call.get("id").asString()).isEqualTo(index==1?"first":"second");
+            assertThat(reply.get("id")).isEqualTo(call.get("id"));
+            assertThat(reply.get("name")).isEqualTo(call.get("name"));
+        }
+    }
+
+    @Test void unpairedResponseCannotTransmit() {
+        var response=new org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse(
+                "unpaired",SearchCode.NAME,"[]");
+        var wire=new GeminiWire();
+        wire.expected=List.of(response);
+        var body=Json.encode(Map.of("contents",List.of(
+                Map.of("role","model","parts",List.of(function(SearchCode.NAME,"other",Map.of("query","x")))),
+                Map.of("role","user","parts",List.of(Map.of("functionResponse",Map.of("name",SearchCode.NAME)))))));
+        var request=new okhttp3.Request.Builder().url(SERVER.baseUrl()+PATH)
+                .post(okhttp3.RequestBody.create(body,okhttp3.MediaType.get("application/json"))).build();
+        assertThatThrownBy(()->wire.correlate(request,4096)).isInstanceOf(java.net.ProtocolException.class);
+        assertThat(wire.correlationFailure).isTrue();
+        receipts(0);
+    }
     @Test void tooLarge() {
         SERVER.stubFor(post(PATH).willReturn(okJson(BODY+" ".repeat(262144))));
         assertThatThrownBy(() -> invoke(context(job,10000))).isInstanceOf(ProviderFailure.class);

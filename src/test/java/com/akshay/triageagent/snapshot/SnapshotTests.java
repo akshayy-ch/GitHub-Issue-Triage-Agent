@@ -180,6 +180,29 @@ class SnapshotTests {
         assertThatThrownBy(()->handle.search("literal","",()->{})).isInstanceOf(IOException.class);
     }
 
+    @Test void publicationStatesAndPinnedAbsence() throws Exception {
+        var reader=mock(GithubReader.class);
+        var downloads=mock(GithubArchiveDownloader.class);
+        when(reader.defaultRevision()).thenReturn(SHA,SHA,"b".repeat(40));
+        when(downloads.download(anyString(),anyLong())).thenReturn(archive('2',"root/link"),
+                archive('0',"root/ready"),archive('2',"root/link"));
+        try (var manager=new RepositorySnapshotManager(reader,downloads); var early=manager.acquire()) {
+            assertThat(manager.state()).isEqualTo(RepositorySnapshotManager.State.INITIALIZING);
+            manager.refresh();
+            assertThat(manager.state()).isEqualTo(RepositorySnapshotManager.State.FAILED_NO_SNAPSHOT);
+            manager.refresh();
+            assertThat(manager.state()).isEqualTo(RepositorySnapshotManager.State.AVAILABLE);
+            assertThat(early.sha()).isNull();
+            try (var ready=manager.acquire()) {
+                assertThat(ready.sha()).isEqualTo(SHA);
+                manager.refresh();
+                assertThat(manager.state()).isEqualTo(RepositorySnapshotManager.State.RETAINED_PREVIOUS);
+                try (var retained=manager.acquire()) {
+                    assertThat(retained.sha()).isEqualTo(ready.sha());
+                }
+            }
+        }
+    }
     @Test void publicationDuringReadAndRejectedRefresh() throws Exception {
         var reader=mock(GithubReader.class);
         var downloads=mock(GithubArchiveDownloader.class);

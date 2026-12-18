@@ -84,9 +84,12 @@ public final class GeminiTransport implements AutoCloseable {
         if (inv.revoked.get()) throw new ProtocolException();
         Response response = null;
         try {
-            response = chain.proceed(chain.request());
+            response = chain.proceed(inv.wire.correlate(chain.request(),inv.input-512));
             // Application interceptor sees decompressed bytes. Never let the SDK buffer an unbounded body.
-            if (response.peekBody(MAX_BYTES + 1L).contentLength() > MAX_BYTES) throw new ProtocolException();
+            try (var peek=response.peekBody(MAX_BYTES + 1L)) {
+                if (peek.contentLength() > MAX_BYTES) throw new ProtocolException();
+                inv.wire.inspect(peek.string(),MAX_BYTES);
+            }
             inv.bodyReceived = true;
             return response;
         } catch (IOException | RuntimeException error) {
@@ -122,6 +125,7 @@ public final class GeminiTransport implements AutoCloseable {
 
     static final class Invocation {
         final RunContext run;
+        final GeminiWire wire=new GeminiWire();
         final int input;
         final AtomicReference<Call> call = new AtomicReference<>();
         final AtomicBoolean sent = new AtomicBoolean();
@@ -158,6 +162,7 @@ public final class GeminiTransport implements AutoCloseable {
 
         RuntimeException failure() {
             run.job.check();
+            if (wire.correlationFailure) return new ProviderFailure(ProviderFailure.Kind.PROVIDER_PROTOCOL);
             if (over) return new RunLimit(RunLimit.Reason.BUDGET,true);
             if (status != null && (status >= 500 || status == 408)) return new RetryableException();
             if (status != null && (status == 401 || status == 403))
@@ -195,6 +200,10 @@ public final class GeminiTransport implements AutoCloseable {
         try {
             var timeout = timer.schedule(invocation::expire, Math.max(0, run.remaining()), TimeUnit.NANOSECONDS);
             try {
+                invocation.wire.expected=prompt.getInstructions().stream()
+                        .filter(org.springframework.ai.chat.messages.ToolResponseMessage.class::isInstance)
+                        .map(org.springframework.ai.chat.messages.ToolResponseMessage.class::cast)
+                        .flatMap(message->message.getResponses().stream()).toList();
                 active.set(invocation);
                 run.check();
                 ChatResponse response;
@@ -213,6 +222,7 @@ public final class GeminiTransport implements AutoCloseable {
                 }
                 return response;
             } finally {
+                invocation.wire.expected=List.of();
                 active.remove();
                 timeout.cancel(false);
             }

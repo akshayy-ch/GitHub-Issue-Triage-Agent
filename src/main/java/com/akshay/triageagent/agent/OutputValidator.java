@@ -90,7 +90,9 @@ final class OutputValidator implements DraftSanitizer.References {
         String summary=prose("summary",raw.summary(),600);
         String rationale=prose("rationale",raw.rationale(),600);
         String draft=prose("draft",raw.draftComment(),2000);
-        if (summary.isBlank() || rationale.isBlank() || draft.isBlank() && !human) throw new ModelOutputException();
+        if (summary.isBlank()) throw new ModelOutputException(ModelOutputException.Reason.SUMMARY_EMPTY);
+        if (rationale.isBlank()) throw new ModelOutputException(ModelOutputException.Reason.RATIONALE_EMPTY);
+        if (draft.isBlank() && !human) throw new ModelOutputException(ModelOutputException.Reason.DRAFT_EMPTY);
         return new ValidatedResult(labels,duplicate,summary,rationale,draft,raw.confidence(),human,
                 List.copyOf(evidence),notes,false);
     }

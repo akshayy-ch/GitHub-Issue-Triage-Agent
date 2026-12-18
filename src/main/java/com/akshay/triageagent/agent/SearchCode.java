@@ -11,7 +11,7 @@ import org.springframework.ai.tool.definition.ToolDefinition;
 
 final class SearchCode implements ToolCallback {
     static final String NAME="searchCode";
-    static final String DESCRIPTION="Case-sensitive literal search of the pinned repository. Optional directory prefix.";
+    static final String DESCRIPTION="Case-sensitive literal search of the pinned repository. Nonblank query up to 256 UTF-8 bytes, no controls. Omit pathPrefix or use empty string for root, otherwise use a relative directory without trailing slash. No extra keys.";
     static final String SCHEMA="""
         {"type":"object","properties":{"query":{"type":"string"},"pathPrefix":{"type":"string"}},"required":["query"]}
         """;
@@ -39,13 +39,15 @@ final class SearchCode implements ToolCallback {
         return () -> execute(run,redact,q,path);
     }
 
+    private record Outcome(String json, List<Snippet> snippets, String error) {}
+
     private String execute(RunContext run,Redactor redact,String q,String path) {
-        long start=System.nanoTime();
-        var guard=new CodeIndex.Guard(run::check,System::nanoTime);
+        long start=run.nanoTime();
+        var guard=new CodeIndex.Guard(run::check,run::nanoTime);
         int step=run.reserveTool();
         var returned=new ArrayList<Snippet>();
-        String error=null;
-        String result;
+        String arguments=Json.encode(Map.of("query",redact.data(q),"pathPrefix",redact.data(path)));
+        Outcome settled;
         try {
             if (run.snapshot==null || run.snapshot.sha()==null) throw new IOException();
             for (var hit : run.snapshot.search(q,path,guard)) {
@@ -57,23 +59,20 @@ final class SearchCode implements ToolCallback {
                 returned.add(new Snippet(run.snapshot.sha(),hit.path(),hit.lineStart(),hit.lineEnd(),content));
                 if (Json.bytes(Json.encode(returned))>run.availableBytes()) returned.removeLast();
             }
-            result=Json.encode(returned);
+            var success=new Outcome(Json.encode(returned),List.copyOf(returned),null);
             guard.run();
+            settled=success;
         } catch (IOException | CodeIndex.Expired failure) {
-            returned.clear();
             run.check();
-            error=failure instanceof CodeIndex.Expired ? "CODE_TIMEOUT" : "CODE_UNAVAILABLE";
-            result="{\"error\":\"code search unavailable\"}";
+            settled=new Outcome("{\"error\":\"code search unavailable\"}",List.of(),
+                    failure instanceof CodeIndex.Expired ? "CODE_TIMEOUT" : "CODE_UNAVAILABLE");
         }
-        run.addBytes(result);
-        run.journal.tool(new RunJournal.Tool(step,NAME,Json.encode(Map.of("query",redact.data(q),"pathPrefix",redact.data(path))),
-                result,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start),error==null,error));
+        run.addBytes(settled.json());
+        run.journal.tool(new RunJournal.Tool(step,NAME,arguments,settled.json(),
+                TimeUnit.NANOSECONDS.toMillis(run.nanoTime()-start),settled.error()==null,settled.error()));
+        // Persistence records the settled outcome. Delivery still requires live authority.
         run.check();
-        if (!returned.isEmpty()) {
-            try { guard.run(); }
-            catch (CodeIndex.Expired timeout) { return "[]"; }
-            run.snippets.addAll(returned);
-        }
-        return result;
+        run.snippets.addAll(settled.snippets());
+        return settled.json();
     }
 }

@@ -15,7 +15,7 @@ import static com.akshay.triageagent.agent.RunLimit.Reason.*;
 
 final class SimilarIssues implements ToolCallback {
     static final String NAME = "findSimilarIssues";
-    static final String DESCRIPTION = "Search earlier issues using 3 to 8 literal words. Returns at most 5.";
+    static final String DESCRIPTION = "Search earlier issues using 3 to 8 literal words after cleaning. Avoid operators, qualifiers and punctuation. Supply boolean includeClosed and no extra keys. Returns at most 5.";
     static final String SCHEMA = """
             {"type":"object","properties":{"keywords":{"type":"string"},"includeClosed":{"type":"boolean"}},
              "required":["keywords","includeClosed"]}

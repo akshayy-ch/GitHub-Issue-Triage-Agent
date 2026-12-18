@@ -24,7 +24,7 @@ public record AgentProperties(
         @NotNull @DurationMin(millis = 1) @DurationMax(seconds = 60) @DefaultValue("60s") Duration runDeadline,
         @Min(1000) @Max(30000) @DefaultValue("30000") int maxInputTokens,
         @NotNull @DecimalMin("0.01") @DecimalMax("0.25") @DefaultValue("0.25") BigDecimal maxCostUsdPerRun,
-        @NotBlank @Pattern(regexp = "v2") @DefaultValue("v2") String promptVersion,
+        @NotBlank @Pattern(regexp = "v3") @DefaultValue("v3") String promptVersion,
         @Min(1) @Max(2048) @DefaultValue("2048") int maxOutputTokens,
         @Min(64) @Max(16384) @DefaultValue("16384") int maxToolBytes,
         @Min(64) @Max(4096) @DefaultValue("4096") int maxResultBytes,

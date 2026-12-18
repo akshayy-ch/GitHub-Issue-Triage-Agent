@@ -45,6 +45,7 @@ record GeminiProcessor(JobQueue jobs, JdbcTemplate jdbc, GithubReader reader, Ag
             var store=new RunStore(jdbc,jobs,job,pricing);
             var id=store.start(issue,prompts,limits.promptVersion(),sha);
             MDC.put("runId",id.toString());
+            org.slf4j.LoggerFactory.getLogger(getClass()).info("Run snapshot run={} pinned={}",id,sha!=null);
             var context=new RunContext(id,job,limits,pricing,store,handle,job.repository());
             var result=answer(context,prompts);
             String hash=SnapshotHash.review(issue);

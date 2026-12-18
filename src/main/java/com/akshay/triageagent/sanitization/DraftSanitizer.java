@@ -99,7 +99,8 @@ public final class DraftSanitizer {
         if (issue.matches() && (issue.group(1)==null || issue.group(1).equalsIgnoreCase(repo)) && refs.issue(issue.group(2)))
             return "issue "+issue.group(2)+suffix;
         var code=CODE.matcher(token);
-        if (!code.matches() || token.contains("_") || token.toLowerCase(Locale.ROOT).startsWith("www.")
+        // A grounded path can still look like a host. Keep dotted paths in structured evidence only.
+        if (!code.matches() || token.contains("_") || code.group(1).contains(".")
                 || !refs.code(code.group(1),code.group(2),code.group(3))) return null;
         return token.replace("#L",":")+suffix;
     }

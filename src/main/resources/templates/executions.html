@@ -22,6 +22,11 @@
   <h2 th:text="|${row.action_type} - ${row.status}|"></h2>
   <p th:text="|Charged attempts ${row.attempt_count} - Updated ${row.updated_at}|"></p>
   <p th:text="${row.summary}"></p>
+  <p th:if="${row.possibleEffect}"><strong>A comment may already exist.</strong> Its outcome is still unconfirmed.</p>
+  <p th:if="${row.throttled}">GitHub requested a delay. Manual requests also respect the rate limit.
+    <span th:if="${row.status == 'DEAD_LETTER'}" th:text="|Earliest scheduled work ${row.next_run_at}|"></span>
+  </p>
+  <p th:if="${row.status == 'PENDING'}" th:text="|Scheduled for ${row.next_run_at}|"></p>
   <p th:if="${row.status == 'RETRY_WAIT'}" th:text="|Next retry ${row.next_run_at}|"></p>
   <a th:if="${row.external_ref != null}" th:href="${row.external_ref}">View comment on GitHub</a>
   <form th:if="${row.retry}" method="post" th:action="@{/executions/{id}/retry(id=${row.id})}">

@@ -117,6 +117,22 @@ class ActionExecutorTests {
         verify(store).finish(lease,null,warning,url+"#issuecomment-9",null);
     }
 
+    @ParameterizedTest @ValueSource(strings={"repeat","edited","removedMarker","otherAuthor","nullAuthor"})
+    void overlappingCommentRecords(String scenario) {
+        var copy = switch (scenario) {
+            case "edited" -> new Comment(9,"Edited "+manifest.marker(),posted.author(),Instant.EPOCH);
+            case "removedMarker" -> new Comment(9,"Edited",posted.author(),Instant.EPOCH);
+            case "otherAuthor" -> new Comment(9,body,new Author(99,"other","User"),Instant.EPOCH);
+            case "nullAuthor" -> new Comment(9,"Edited",null,Instant.EPOCH);
+            default -> posted;
+        };
+        when(writer.listComments(1)).thenReturn(List.of(copy,posted));
+        run();
+        noWrite();
+        if (scenario.endsWith("Author")) verify(store).finish(lease,"MALFORMED",null,null,null);
+        else verify(store).finish(lease,null,scenario.equals("repeat")?null:"CONTENT_DIVERGED",url+"#issuecomment-9",null);
+    }
+
     @AfterEach void close() { executor.close(); }
 
     @ParameterizedTest @ValueSource(strings={"add","present","removed","exclusive"})

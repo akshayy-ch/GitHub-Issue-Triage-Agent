@@ -110,6 +110,38 @@ class ApprovalWebTests {
         assertThat(html).contains(failed?"could not return":code.equals("CONTENT_DIVERGED")?"differs":"Multiple");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"dispatch","retry","processing","throttled","unknown","resolved","labels"})
+    void intermediateEffectWarnings(String scenario) throws Exception {
+        String status = switch (scenario) {
+            case "retry","throttled" -> "RETRY_WAIT";
+            case "unknown" -> "DEAD_LETTER";
+            case "resolved" -> "SUCCEEDED";
+            default -> "PROCESSING";
+        };
+        String code = switch (scenario) {
+            case "dispatch" -> "DISPATCHING";
+            case "unknown" -> "OUTCOME_UNKNOWN";
+            case "processing" -> "EXPIRED";
+            case "resolved" -> "";
+            default -> "MALFORMED";
+        };
+        String note = switch (scenario) {
+            case "dispatch" -> "raw-provider";
+            case "throttled" -> "RATE_LIMITED_1:MALFORMED:POSSIBLE";
+            default -> "raw-provider:POSSIBLE";
+        };
+        when(store.executions(id)).thenReturn(List.of(Map.of("id",id,"action_type",
+                scenario.equals("labels")?"APPLY_LABELS":"POST_COMMENT","status",status,"attempt_count",2,
+                "updated_at","today","last_error",note,"error_class",code,"lease_version",2L,"next_run_at","tomorrow")));
+        var html = mvc.perform(get(url+"/executions").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).doesNotContain("raw-provider","RATE_LIMITED_1",":POSSIBLE");
+        if (Set.of("resolved","labels").contains(scenario)) assertThat(html).doesNotContain("may already exist");
+        else assertThat(html).contains("may already exist");
+        if (scenario.equals("throttled")) assertThat(html).contains("Manual requests also respect","tomorrow");
+    }
+
     @Test void executionDiagnosticsAreAllowListed() throws Exception {
         when(store.executions(id)).thenReturn(List.of(Map.of("id",id,"action_type","POST_COMMENT",
                 "status","SUCCEEDED","attempt_count",1,"updated_at","today","last_error","raw-secret",

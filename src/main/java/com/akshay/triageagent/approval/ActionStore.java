@@ -198,26 +198,28 @@ final class ActionStore {
     void recover() {
         for (var t : targets("""
                 ((e.status='PROCESSING' AND locked_until<=statement_timestamp())
-                 OR (e.status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE' AND attempt_count>=max_attempts))
+                 OR (e.status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE'
+                     AND last_error IS DISTINCT FROM 'CHECK_ONLY' AND attempt_count>=max_attempts))
                  ORDER BY locked_until,e.id LIMIT 32
                 """,repo)) {
             tx.executeWithoutResult(s -> {
                 if (!lock(t,true)) return;
                 int count = db.update("""
                         UPDATE action_executions SET
-                        status=CASE WHEN attempt_count>=max_attempts OR error_class='RECONCILE'
+                        status=CASE WHEN attempt_count>=max_attempts OR error_class='RECONCILE' OR last_error='CHECK_ONLY'
                             THEN 'DEAD_LETTER' ELSE 'RETRY_WAIT' END,
                         locked_by=NULL,locked_until=NULL,last_heartbeat_at=NULL,
-                        error_class=CASE WHEN error_class='RECONCILE' OR (attempt_count>=max_attempts
+                        error_class=CASE WHEN error_class='RECONCILE' OR last_error='CHECK_ONLY' OR (attempt_count>=max_attempts
                             AND (error_class='DISPATCHING' OR last_error LIKE '%POSSIBLE%'))
                             THEN 'OUTCOME_UNKNOWN' ELSE 'EXPIRED' END,
                         last_error='EXPIRED' ||
                             CASE WHEN last_error LIKE '%MALFORMED%' THEN ':MALFORMED' ELSE '' END ||
-                            CASE WHEN error_class IN ('DISPATCHING','RECONCILE') OR last_error LIKE '%POSSIBLE%'
+                            CASE WHEN error_class IN ('DISPATCHING','RECONCILE') OR last_error='CHECK_ONLY' OR last_error LIKE '%POSSIBLE%'
                                  THEN ':POSSIBLE' ELSE '' END,
                         next_run_at=clock_timestamp(),updated_at=clock_timestamp()
                         WHERE id=? AND ((status='PROCESSING' AND locked_until<=clock_timestamp())
-                        OR (status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE' AND attempt_count>=max_attempts))
+                        OR (status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE'
+                     AND last_error IS DISTINCT FROM 'CHECK_ONLY' AND attempt_count>=max_attempts))
                         """,t.id);
                 if (count==1) {
                     aggregate(t);
@@ -228,16 +230,20 @@ final class ActionStore {
     }
 
     void finish(Lease l, String error, String note, String url, RateLimitedException limit) {
-        boolean refund = !l.readOnly() && limit!=null && l.version<12;
+        // Only a direct throttle can refund a claim. Guidance from a later read
+        // must never extend the retry budget of a possibly successful POST.
+        boolean refund = "RATE_LIMITED".equals(error) && !l.readOnly() && limit!=null && l.version<12;
         boolean malformed = l.previous!=null && l.previous.contains("MALFORMED");
         boolean retry = refund || !l.readOnly() && l.attempt<l.max && ("RETRYABLE".equals(error)
                 || "MALFORMED".equals(error) && !malformed);
         String status = error==null ? "SUCCEEDED" : retry ? "RETRY_WAIT" : "DEAD_LETTER";
-        int minutes = refund && limit.unguided()
+        int minutes = limit!=null && limit.unguided()
                 ? RetryPolicy.fallbackMinutes(l.previous==null ? null : l.previous.split(":")[0]) : 0;
         boolean possible = l.possible() || "POSSIBLE".equals(note) || l.readOnly();
         String classification = error!=null && possible && !retry ? "OUTCOME_UNKNOWN" : error;
-        String diagnostic = error==null ? note : (minutes>0 ? "RATE_LIMITED_"+minutes : error)
+        String throttle = minutes>0 ? "RATE_LIMITED_"+minutes : "RATE_LIMITED";
+        String reason = limit==null ? error : "RATE_LIMITED".equals(error) ? throttle : throttle+":"+error;
+        String diagnostic = error==null ? note : reason
                 + (malformed && !"MALFORMED".equals(error) ? ":MALFORMED" : "")
                 + (possible ? ":POSSIBLE" : "");
         owned(l,t -> {
@@ -249,7 +255,7 @@ final class ActionStore {
                       WHEN ? THEN greatest(statement_timestamp()+interval '10 seconds',
                         least(statement_timestamp()+interval '24 hours',?::timestamptz))
                       ELSE statement_timestamp()+?*interval '1 ms' END
-                    """ + LIVE,status,classification,diagnostic,url,refund?1:0,minutes,minutes,refund,
+                    """ + LIVE,status,classification,diagnostic,url,refund?1:0,minutes,minutes,limit!=null,
                     limit==null ? null : Timestamp.from(limit.retryAt()),RetryPolicy.delayMillis(l.attempt),
                     t.id,l.version,l.owner)!=1) throw new Lost();
             // A previously uncertain comment can discover stale content itself.
@@ -276,21 +282,27 @@ final class ActionStore {
                 if (readOnly ? !"POST_COMMENT".equals(w.type) : w.stale) throw new Integrity();
             } catch (Integrity invalid) { throw ReviewStore.conflict(); }
             int count = db.update(readOnly ? """
-                    UPDATE action_executions SET status='PENDING',next_run_at=clock_timestamp(),
+                    UPDATE action_executions SET status='PENDING',
+                    next_run_at=CASE WHEN starts_with(last_error,'RATE_LIMITED')
+                        THEN greatest(next_run_at,clock_timestamp()) ELSE clock_timestamp() END,
                     updated_at=clock_timestamp(),error_class='RECONCILE',last_error='CHECK_ONLY'
                     WHERE id=? AND lease_version=? AND status='DEAD_LETTER'
                     AND action_type='POST_COMMENT' AND error_class='OUTCOME_UNKNOWN'
                     """ : """
-                    UPDATE action_executions SET status='PENDING',attempt_count=0,next_run_at=clock_timestamp(),
+                    UPDATE action_executions SET status='PENDING',attempt_count=0,
+                    next_run_at=CASE WHEN starts_with(last_error,'RATE_LIMITED')
+                        THEN greatest(next_run_at,clock_timestamp()) ELSE clock_timestamp() END,
                     updated_at=clock_timestamp(),error_class=NULL,last_error=NULL
                     WHERE id=? AND lease_version=? AND status='DEAD_LETTER'
+                    AND last_error IS DISTINCT FROM 'CHECK_ONLY'
                     AND error_class IN ('FATAL','RETRYABLE','RATE_LIMITED','EXPIRED','MALFORMED','CONFLICT','ISSUE_UNAVAILABLE')
                     """,id,generation);
             if (count==0) {
                 // A duplicate click on the same still-pending generation is harmless.
                 if (db.queryForList("""
                         SELECT id FROM action_executions WHERE id=? AND lease_version=? AND status='PENDING'
-                        AND (error_class IS NOT DISTINCT FROM 'RECONCILE')=?
+                        AND CASE WHEN ? THEN error_class='RECONCILE' AND last_error='CHECK_ONLY'
+                                 ELSE error_class IS NULL AND last_error IS NULL END
                         """,id,generation,readOnly).isEmpty()) throw ReviewStore.conflict();
             } else {
                 aggregate(t);

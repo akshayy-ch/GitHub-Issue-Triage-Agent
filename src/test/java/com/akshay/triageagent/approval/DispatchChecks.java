@@ -9,6 +9,7 @@ import com.akshay.triageagent.agent.Json;
 import com.akshay.triageagent.approval.ActionStore.*;
 import com.akshay.triageagent.config.*;
 import com.akshay.triageagent.github.LoopbackWriter;
+import com.akshay.triageagent.queue.RateLimitedException;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.extension.ResponseDefinitionTransformerV2;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
@@ -76,7 +77,7 @@ public final class DispatchChecks {
                 labels ? "APPLY_LABELS" : "POST_COMMENT");
         db.update("UPDATE action_executions SET next_run_at=clock_timestamp()-interval '1 hour' WHERE id=?",id);
         if (Set.of("malformed","oversize","incorrect","timeout","crash","checkExpiry","staleCheck",
-                "emptyCheck","checkAccount","checkIntegrity").contains(scenario)) {
+                "emptyCheck","checkAccount","checkIntegrity","finalThrottle").contains(scenario)) {
             db.update("UPDATE action_executions SET attempt_count=3,lease_version=3 WHERE id=?",id);
         }
         lease = store.claim("dispatch");
@@ -111,6 +112,12 @@ public final class DispatchChecks {
         server.stubFor(post(COMMENTS).willReturn(okJson(posted)));
         String expected = "INTEGRITY";
         switch (scenario) {
+            case "prior403","priorGuided","priorUnguided","priorExpiry","priorCutoff",
+                    "timeout429","timeoutSecondary","malformedThrottle","finalThrottle","readThrottle",
+                    "checkGenerations","badClass","badNote","overlap","conflictText","conflictAuthor","edited" -> {
+                correctiveTransition();
+                return;
+            }
             case "payload" -> db.update("UPDATE action_executions SET payload_json='{}' WHERE id=?",id);
             case "hash" -> db.update("UPDATE proposed_actions SET approved_manifest_hash=repeat('0',64)");
             case "missing" -> db.update("DELETE FROM action_executions WHERE id<>?",id);
@@ -190,6 +197,204 @@ public final class DispatchChecks {
                 failed(expected,"EXECUTION_FAILED");
                 noPost();
             }
+        }
+    }
+
+    private void correctiveTransition() throws Exception {
+        store.finish(sibling,null,null,null,null);
+        var completed = db.queryForMap("SELECT * FROM action_executions WHERE id<>?",id);
+        switch (scenario) {
+            case "timeout429","timeoutSecondary","malformedThrottle","finalThrottle" -> throttledSearch();
+            case "prior403","priorGuided","priorUnguided","priorExpiry","priorCutoff" -> inheritedUncertainty();
+            case "checkGenerations","readThrottle","badClass","badNote" -> checkOnly();
+            default -> commentIdentity();
+        }
+        assertThat(db.queryForMap("SELECT * FROM action_executions WHERE id<>?",id)).isEqualTo(completed);
+    }
+
+    private void state(String status,String code,String note,int attempts,long version,String rollup) {
+        var row = db.queryForMap("SELECT * FROM action_executions WHERE id=?",id);
+        assertThat(row.get("status")).isEqualTo(status);
+        assertThat(row.get("error_class")).isEqualTo(code);
+        assertThat(row.get("last_error")).isEqualTo(note);
+        assertThat(row.get("attempt_count")).isEqualTo(attempts);
+        assertThat(row.get("lease_version")).isEqualTo(version);
+        assertThat(parent()).isEqualTo(rollup);
+    }
+
+    private void delay(int seconds) {
+        // Compare database timestamps, allowing for HTTP parsing and lock acquisition.
+        double delta = db.queryForObject("""
+                SELECT extract(epoch FROM next_run_at-updated_at) FROM action_executions WHERE id=?
+                """,Double.class,id);
+        assertThat(delta).isBetween(seconds-2.0,seconds+2.0);
+        assertThat(store.claim("early")).isNull();
+    }
+
+    private Lease due() {
+        db.update("UPDATE action_executions SET next_run_at=clock_timestamp() WHERE id=?",id);
+        return store.claim("next");
+    }
+
+    private void throttledSearch() {
+        boolean timeout = scenario.startsWith("timeout");
+        boolean secondary = scenario.equals("timeoutSecondary");
+        boolean exhausted = scenario.equals("finalThrottle");
+        var refusal = secondary ? aResponse().withStatus(403)
+                .withBody("{\"message\":\"You have exceeded a secondary rate limit\"}")
+                : aResponse().withStatus(429).withHeader("Retry-After",scenario.equals("malformedThrottle")?"999999":"3600");
+        server.stubFor(post(COMMENTS).inScenario("post").whenScenarioStateIs("Started").willSetStateTo("landed")
+                .willReturn(timeout ? okJson(posted).withFixedDelay(4500) : okJson("{")));
+        server.stubFor(get(HISTORY).inScenario("post").whenScenarioStateIs("landed").willReturn(refusal));
+        execute(lease);
+        exactPost();
+        server.verify(2,getRequestedFor(urlEqualTo(HISTORY)));
+        String original = timeout?"RETRYABLE":"MALFORMED";
+        String note = (secondary?"RATE_LIMITED_1":"RATE_LIMITED")+":"+original+":POSSIBLE";
+        state(exhausted?"DEAD_LETTER":"RETRY_WAIT",exhausted?"OUTCOME_UNKNOWN":original,note,
+                exhausted?4:1,exhausted?4:1,exhausted?"EXECUTION_FAILED":"APPROVED");
+        delay(secondary?60:scenario.equals("malformedThrottle")?86400:3600);
+        if (exhausted) {
+            assertThatThrownBy(() -> store.retry(id,4)).isInstanceOf(ResponseStatusException.class);
+            store.reconcile(id,4);
+            state("PENDING","RECONCILE","CHECK_ONLY",4,4,"APPROVED");
+            delay(3600);
+        }
+        if (scenario.equals("malformedThrottle")) {
+            var second = due();
+            store.finish(second,"MALFORMED",null,null,null);
+            state("DEAD_LETTER","OUTCOME_UNKNOWN","MALFORMED:POSSIBLE",2,2,"EXECUTION_FAILED");
+        }
+        exactPost();
+    }
+
+    private void inheritedUncertainty() {
+        if (scenario.equals("prior403")) {
+            server.stubFor(post(COMMENTS).willReturn(okJson("{")));
+            execute(lease);
+            exactPost();
+            state("RETRY_WAIT","MALFORMED","MALFORMED:POSSIBLE",1,1,"APPROVED");
+            server.resetRequests();
+            server.stubFor(post(COMMENTS).willReturn(aResponse().withStatus(403)));
+            execute(due());
+            exactPost();
+            state("DEAD_LETTER","OUTCOME_UNKNOWN","FATAL:MALFORMED:POSSIBLE",2,2,"EXECUTION_FAILED");
+            assertThatThrownBy(() -> store.retry(id,2)).isInstanceOf(ResponseStatusException.class);
+            return;
+        }
+        // Seed the ambiguous boundary through the real fenced store, without sending a POST.
+        store.armPost(lease,store.load(lease));
+        store.finish(lease,"RETRYABLE","POSSIBLE",null,null);
+        state("RETRY_WAIT","RETRYABLE","RETRYABLE:POSSIBLE",1,1,"APPROVED");
+        if (scenario.equals("priorExpiry")) {
+            for (int attempt=2;attempt<=4;attempt++) {
+                assertThat(due().possible()).isTrue();
+                expire();
+                store.recover();
+                boolean terminal = attempt==4;
+                state(terminal?"DEAD_LETTER":"RETRY_WAIT",terminal?"OUTCOME_UNKNOWN":"EXPIRED",
+                        "EXPIRED:POSSIBLE",attempt,attempt,terminal?"EXECUTION_FAILED":"APPROVED");
+            }
+            assertThat(store.claim("exhausted")).isNull();
+            assertThatThrownBy(() -> store.retry(id,4)).isInstanceOf(ResponseStatusException.class);
+        } else if (scenario.equals("priorUnguided")) {
+            long version=1;
+            for (int minutes : List.of(1,2,4,8,16,16)) {
+                var next = due();
+                store.finish(next,"RATE_LIMITED",null,null,RateLimitedException.withoutGuidance(java.time.Instant.now()));
+                state("RETRY_WAIT","RATE_LIMITED","RATE_LIMITED_"+minutes+":POSSIBLE",1,++version,"APPROVED");
+                delay(minutes*60);
+                assertThat(next.attempt()).isEqualTo(2);
+            }
+        } else {
+            boolean cutoff = scenario.equals("priorCutoff");
+            if (cutoff) db.update("UPDATE action_executions SET lease_version=11 WHERE id=?",id);
+            server.stubFor(get("/user").willReturn(aResponse().withStatus(429).withHeader("Retry-After","1")));
+            execute(due());
+            state(cutoff?"DEAD_LETTER":"RETRY_WAIT",cutoff?"OUTCOME_UNKNOWN":"RATE_LIMITED",
+                    "RATE_LIMITED:POSSIBLE",cutoff?2:1,cutoff?12:2,cutoff?"EXECUTION_FAILED":"APPROVED");
+            delay(10);
+            if (cutoff) assertThatThrownBy(() -> store.retry(id,12)).isInstanceOf(ResponseStatusException.class);
+        }
+        noPost();
+    }
+
+    private void checkOnly() throws Exception {
+        store.armPost(lease,store.load(lease));
+        store.finish(lease,"FATAL","POSSIBLE",null,null);
+        state("DEAD_LETTER","OUTCOME_UNKNOWN","FATAL:POSSIBLE",1,1,"EXECUTION_FAILED");
+        if (scenario.equals("checkGenerations")) {
+            var barrier = new CyclicBarrier(2);
+            try (var pool = Executors.newFixedThreadPool(2)) {
+                Callable<UUID> request = () -> { barrier.await(5,TimeUnit.SECONDS); return store.reconcile(id,1); };
+                var a = pool.submit(request);
+                var b = pool.submit(request);
+                assertThat(a.get(10,TimeUnit.SECONDS)).isEqualTo(b.get(10,TimeUnit.SECONDS));
+            }
+        } else store.reconcile(id,1);
+        state("PENDING","RECONCILE","CHECK_ONLY",1,1,"APPROVED");
+        if (scenario.startsWith("bad")) {
+            boolean badClass = scenario.equals("badClass");
+            db.update("UPDATE action_executions SET error_class=?,last_error=? WHERE id=?",
+                    badClass?"EXPIRED":"RECONCILE",badClass?"CHECK_ONLY":"EXPIRED",id);
+            store.recover();
+            assertThat(store.claim("ordinary")).isNull();
+            assertThatThrownBy(() -> store.retry(id,1)).isInstanceOf(ResponseStatusException.class);
+            assertThatThrownBy(() -> store.reconcile(id,1)).isInstanceOf(ResponseStatusException.class);
+            state("PENDING",badClass?"EXPIRED":"RECONCILE",badClass?"CHECK_ONLY":"EXPIRED",1,1,"APPROVED");
+            noPost();
+            return;
+        }
+        boolean throttle = scenario.equals("readThrottle");
+        if (throttle) server.stubFor(get(HISTORY).willReturn(aResponse().withStatus(429).withHeader("Retry-After","3600")));
+        for (long version=2; version<=4; version++) {
+            var check = store.claim("review");
+            assertThat(check.readOnly()).isTrue();
+            state("PROCESSING","RECONCILE","CHECK_ONLY",1,version,"APPROVED");
+            assertThat(store.claim("duplicate")).isNull();
+            execute(check);
+            noPost();
+            state("DEAD_LETTER","OUTCOME_UNKNOWN",throttle?"RATE_LIMITED:POSSIBLE":"RETRYABLE:POSSIBLE",
+                    1,version,"EXECUTION_FAILED");
+            long old = version-1;
+            assertThatThrownBy(() -> store.reconcile(id,old)).isInstanceOf(ResponseStatusException.class);
+            assertThatThrownBy(() -> store.retry(id,check.version())).isInstanceOf(ResponseStatusException.class);
+            assertThat(store.claim("no-loop")).isNull();
+            if (throttle) {
+                delay(3600);
+                store.reconcile(id,version);
+                delay(3600);
+                break;
+            }
+            if (version<4) store.reconcile(id,version);
+        }
+        server.verify(throttle?1:3,getRequestedFor(urlEqualTo(HISTORY)));
+        noPost();
+    }
+
+    private void commentIdentity() {
+        String edited = posted.replace("Check","Edited");
+        if (scenario.equals("edited")) server.stubFor(get(HISTORY).willReturn(okJson("["+edited+"]")));
+        else {
+            String second = switch (scenario) {
+                case "overlap" -> posted;
+                case "conflictText" -> edited;
+                default -> posted.replace("\"id\":20","\"id\":21");
+            };
+            String path = COMMENTS+"?per_page=100&page=2";
+            String link = "<http://127.0.0.1:"+server.port()+path+">; rel=\"next\"";
+            server.stubFor(get(HISTORY).willReturn(okJson("["+posted+"]").withHeader("Link",link)));
+            server.stubFor(get(path).willReturn(okJson("["+second+"]")));
+        }
+        execute(lease);
+        noPost();
+        if (!scenario.equals("edited")) server.verify(1,getRequestedFor(urlEqualTo(COMMENTS+"?per_page=100&page=2")));
+        if (scenario.equals("conflictAuthor")) {
+            state("RETRY_WAIT","MALFORMED","MALFORMED",1,1,"APPROVED");
+            assertThat(db.queryForObject("SELECT external_ref FROM action_executions WHERE id=?",String.class,id)).isNull();
+        } else {
+            state("SUCCEEDED",null,scenario.equals("overlap")?null:"CONTENT_DIVERGED",1,1,"EXECUTED");
+            assertThat(value("external_ref")).isEqualTo(REFERENCE);
         }
     }
 
@@ -311,7 +516,10 @@ public final class DispatchChecks {
 
     private void execute(Lease l) { executor.execute(l,new AtomicBoolean()); }
     private void expire() { db.update("UPDATE action_executions SET locked_until=clock_timestamp() WHERE id=?",id); }
-    private void noPost() { server.verify(0,postRequestedFor(anyUrl())); }
+    private void noPost() {
+        server.verify(0,postRequestedFor(anyUrl()));
+        assertThat(server.getAllServeEvents()).allMatch(e -> "GET".equals(e.getRequest().getMethod().getName()));
+    }
     private void exactPost() {
         server.verify(1,postRequestedFor(anyUrl()));
         server.verify(1,postRequestedFor(urlEqualTo(labels?ISSUE+"/labels":COMMENTS))

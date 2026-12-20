@@ -536,6 +536,18 @@ class DurableQueueIT {
             "comment","labels","malformed","oversize","incorrect","timeout","crash","checkExpiry","staleCheck",
             "emptyCheck","malformedHistory","declined","unknownThenStale","checkAccount","checkIntegrity"})
     void dispatchSecurity(String scenario) throws Exception {
+        exerciseDispatch(scenario);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"prior403","priorGuided","priorUnguided","priorExpiry","priorCutoff",
+            "timeout429","timeoutSecondary","malformedThrottle","finalThrottle","readThrottle",
+            "checkGenerations","badClass","badNote","overlap","conflictText","conflictAuthor","edited"})
+    void correctiveTransitions(String scenario) throws Exception {
+        exerciseDispatch(scenario);
+    }
+
+    private void exerciseDispatch(String scenario) throws Exception {
         orderedEvent(0,0);
         completion(claim(),new AtomicInteger(),RESULT).run();
         com.akshay.triageagent.approval.DispatchChecks.exercise(api,jdbc,scenario);

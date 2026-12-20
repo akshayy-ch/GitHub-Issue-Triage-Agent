@@ -92,7 +92,7 @@ final class ApprovalController {
                 || !ref.matches(java.util.regex.Pattern.quote(url)+"[1-9][0-9]{0,18}")) safe.put("external_ref",null);
         String code = String.valueOf(row.get("error_class"));
         String reason = switch (code) {
-            case "OUTCOME_UNKNOWN" -> "A comment may already exist. Check GitHub. Reconciliation only reads comments and never posts.";
+            case "OUTCOME_UNKNOWN" -> "Check GitHub. Reconciliation only reads comments and never posts.";
             case "RECONCILE" -> "Read-only comment check requested. The previous outcome remains unknown.";
             case "ISSUE_UNAVAILABLE" -> "GitHub could not return this issue. Check deletion, transfer and repository access.";
             case "STALE" -> "Issue changed or is no longer eligible. Request fresh triage.";
@@ -110,6 +110,12 @@ final class ApprovalController {
         safe.put("retry", "EXECUTION_FAILED".equals(p.status()) && "DEAD_LETTER".equals(row.get("status"))
                 && !reason.isEmpty() && !Set.of("STALE","INTEGRITY","OUTCOME_UNKNOWN","RECONCILE").contains(code));
         String note = String.valueOf(row.get("last_error"));
+        boolean pendingEffect = "POST_COMMENT".equals(row.get("action_type"))
+                && !"SUCCEEDED".equals(row.get("status"))
+                && (Set.of("DISPATCHING","OUTCOME_UNKNOWN","RECONCILE").contains(code)
+                    || note.equals("POSSIBLE") || note.endsWith(":POSSIBLE"));
+        safe.put("possibleEffect",pendingEffect);
+        safe.put("throttled","RATE_LIMITED".equals(code) || note.startsWith("RATE_LIMITED"));
         if ("SUCCEEDED".equals(row.get("status"))) reason = switch (note) {
             case "CONTENT_DIVERGED" -> "CONTENT_DIVERGED - The existing comment differs from the approved text.";
             case "DUPLICATE_EFFECT" -> "Multiple execution comments found. Review duplicates on GitHub.";

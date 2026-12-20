@@ -103,7 +103,14 @@ final class ActionExecutor implements AutoCloseable {
     record Result(String note, String url) {}
     private static final class Uncertain extends RuntimeException {
         private final RuntimeException failure;
-        Uncertain(RuntimeException failure) { this.failure = failure; }
+        private final RateLimitedException guidance;
+
+        Uncertain(RuntimeException failure) { this(failure,null); }
+
+        Uncertain(RuntimeException failure, RateLimitedException guidance) {
+            this.failure = failure;
+            this.guidance = guidance;
+        }
     }
     private static final class Unavailable extends RuntimeException {}
     static final class Conflict extends RuntimeException {}
@@ -137,8 +144,13 @@ final class ActionExecutor implements AutoCloseable {
                 case FatalException ignored -> "FATAL";
                 default -> throw failure;
             };
-            if (!lost.get() && !abandoned) store.finish(l,code,failure instanceof Uncertain ? "POSSIBLE" : null,null,
-                    failure instanceof RateLimitedException throttle ? throttle : null);
+            RateLimitedException guidance = switch (failure) {
+                case Uncertain unknown -> unknown.guidance;
+                case RateLimitedException throttle -> throttle;
+                default -> null;
+            };
+            if (!lost.get() && !abandoned) store.finish(l,code,
+                    failure instanceof Uncertain ? "POSSIBLE" : null,null,guidance);
             return;
         }
         if (!lost.get() && !abandoned) store.finish(l,null,result.note,result.url,null);
@@ -222,8 +234,10 @@ final class ActionExecutor implements AutoCloseable {
                 if (found!=null) return found;
             } catch (Integrity invalid) {
                 throw new Uncertain(invalid);
-            } catch (RetryableException | FatalException | RateLimitedException unavailable) {
-                // The failed read must not refund or erase the ambiguous POST.
+            } catch (RateLimitedException throttle) {
+                // Preserve the charged POST outcome. The GET contributes only a deadline.
+                throw new Uncertain(uncertain,throttle);
+            } catch (RetryableException | FatalException unavailable) {
                 LOG.warn("event=reconciliation outcome=unavailable execution={}",l.target().id());
             }
             throw new Uncertain(uncertain);
@@ -236,13 +250,23 @@ final class ActionExecutor implements AutoCloseable {
 
     private Result reconcile(ApprovedManifest m) {
         var comments = writer.listComments(m.issue());
-        if (comments.stream().anyMatch(c -> c.body().contains(m.marker()) && c.author()==null))
-            throw new MalformedResponse();
-        var found = comments.stream().filter(c -> own(c,m)).toList();
+        // Pagination can show the same ID on both sides of an edit.
+        var byId = new LinkedHashMap<Long,List<Comment>>();
+        for (var c : comments) byId.computeIfAbsent(c.id(), ignored -> new ArrayList<>()).add(c);
+        var found = new ArrayList<Comment>();
+        String expected = m.comment()+"\n\n"+m.marker();
+        boolean changed = false;
+        for (var copies : byId.values()) {
+            if (copies.stream().noneMatch(c -> c.body().contains(m.marker()))) continue;
+            var author = copies.getFirst().author();
+            if (author==null || copies.stream().anyMatch(c -> c.author()==null || c.author().id()!=author.id()))
+                throw new MalformedResponse();
+            if (author.id()!=account) continue;
+            found.add(copies.getFirst());
+            if (copies.stream().anyMatch(c -> !expected.equals(c.body()))) changed = true;
+        }
         LOG.info("event=reconciliation proposal={} matches={}",m.proposalId(),found.size());
         if (found.isEmpty()) return null;
-        String expected = m.comment()+"\n\n"+m.marker();
-        boolean changed = found.stream().anyMatch(c -> !expected.equals(c.body()));
         String warning = found.size()>1 ? (changed ? "DUPLICATE_DIVERGED" : "DUPLICATE_EFFECT")
                 : changed ? "CONTENT_DIVERGED" : null;
         return new Result(warning,link(m,found.getFirst()).url());

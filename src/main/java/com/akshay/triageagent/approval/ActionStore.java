@@ -35,7 +35,10 @@ final class ActionStore {
     }
 
     record Target(UUID parent, int number, UUID id) {}
-    record Lease(Target target, long version, String owner, int attempt, int max, String previous) {}
+    record Lease(Target target, long version, String owner, int attempt, int max, String previous) {
+        boolean readOnly() { return "CHECK_ONLY".equals(previous); }
+        boolean possible() { return previous!=null && previous.contains("POSSIBLE"); }
+    }
     record Work(ApprovedManifest manifest, long issueId, String type, String sha, String evidence, boolean stale) {}
     static final class Integrity extends RuntimeException {}
     static final class Lost extends RuntimeException {}
@@ -76,7 +79,10 @@ final class ActionStore {
     }
 
     private static final String DUE = """
-            status IN ('PENDING','RETRY_WAIT') AND next_run_at<=statement_timestamp() AND attempt_count<max_attempts
+            status IN ('PENDING','RETRY_WAIT') AND next_run_at<=statement_timestamp()
+            AND ((error_class='RECONCILE' AND action_type='POST_COMMENT' AND last_error='CHECK_ONLY')
+              OR (error_class IS DISTINCT FROM 'RECONCILE' AND last_error IS DISTINCT FROM 'CHECK_ONLY'
+                  AND attempt_count<max_attempts))
             """;
 
     Lease claim(String owner) {
@@ -84,7 +90,8 @@ final class ActionStore {
             Lease lease = tx.execute(s -> {
                 if (!lock(t,true)) return null;
                 return db.query("""
-                        UPDATE action_executions SET status='PROCESSING',attempt_count=attempt_count+1,
+                        UPDATE action_executions SET status='PROCESSING',attempt_count=attempt_count+
+                        CASE WHEN error_class='RECONCILE' THEN 0 ELSE 1 END,
                         lease_version=lease_version+1,locked_by=?,locked_until=clock_timestamp()+?*interval '1 ms',
                         last_heartbeat_at=clock_timestamp(), updated_at=clock_timestamp() WHERE id=? AND
                         """ + DUE + " RETURNING lease_version,attempt_count,max_attempts,last_error",
@@ -118,6 +125,23 @@ final class ActionStore {
         });
     }
 
+    // Commit intent before the HTTP call. A crash from here on cannot prove absence.
+    void armPost(Lease l, Work expected) {
+        owned(l,t -> {
+            var current = verify(t);
+            if (current.stale()) throw new Stale();
+            if (l.readOnly() || !current.equals(expected) || !"POST_COMMENT".equals(current.type()))
+                throw new Integrity();
+            if (db.update("""
+                    UPDATE action_executions SET error_class='DISPATCHING',updated_at=clock_timestamp()
+                    """ + LIVE + " AND error_class IS DISTINCT FROM 'RECONCILE'",
+                    t.id,l.version,l.owner)!=1) throw new Lost();
+            return true;
+        });
+    }
+
+    static final class Stale extends RuntimeException {}
+
     private Work verify(Target t) {
         var p = db.queryForMap("""
                 SELECT p.run_id,p.revision,p.final_labels,p.final_comment,p.approved_manifest_hash,p.approval_status,
@@ -136,7 +160,7 @@ final class ActionStore {
                 """,t.parent);
         try {
             String status = (String)p.get("approval_status");
-            boolean stale = rows.stream().anyMatch(r -> "DEAD_LETTER".equals(r.get("status"))
+            boolean stale = "STALE".equals(status) || rows.stream().anyMatch(r -> "DEAD_LETTER".equals(r.get("status"))
                     && "STALE".equals(r.get("error_class")));
             boolean failed = rows.stream().anyMatch(r -> "DEAD_LETTER".equals(r.get("status")));
             if (!stale && failed != "EXECUTION_FAILED".equals(status)) throw new Integrity();
@@ -174,19 +198,26 @@ final class ActionStore {
     void recover() {
         for (var t : targets("""
                 ((e.status='PROCESSING' AND locked_until<=statement_timestamp())
-                 OR (e.status IN ('PENDING','RETRY_WAIT') AND attempt_count>=max_attempts))
+                 OR (e.status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE' AND attempt_count>=max_attempts))
                  ORDER BY locked_until,e.id LIMIT 32
                 """,repo)) {
             tx.executeWithoutResult(s -> {
                 if (!lock(t,true)) return;
                 int count = db.update("""
                         UPDATE action_executions SET
-                        status=CASE WHEN attempt_count>=max_attempts THEN 'DEAD_LETTER' ELSE 'RETRY_WAIT' END,
-                        locked_by=NULL,locked_until=NULL,last_heartbeat_at=NULL,error_class='EXPIRED',
-                        last_error=CASE WHEN last_error LIKE '%MALFORMED%' THEN 'EXPIRED:MALFORMED' ELSE 'EXPIRED' END,
+                        status=CASE WHEN attempt_count>=max_attempts OR error_class='RECONCILE'
+                            THEN 'DEAD_LETTER' ELSE 'RETRY_WAIT' END,
+                        locked_by=NULL,locked_until=NULL,last_heartbeat_at=NULL,
+                        error_class=CASE WHEN error_class='RECONCILE' OR (attempt_count>=max_attempts
+                            AND (error_class='DISPATCHING' OR last_error LIKE '%POSSIBLE%'))
+                            THEN 'OUTCOME_UNKNOWN' ELSE 'EXPIRED' END,
+                        last_error='EXPIRED' ||
+                            CASE WHEN last_error LIKE '%MALFORMED%' THEN ':MALFORMED' ELSE '' END ||
+                            CASE WHEN error_class IN ('DISPATCHING','RECONCILE') OR last_error LIKE '%POSSIBLE%'
+                                 THEN ':POSSIBLE' ELSE '' END,
                         next_run_at=clock_timestamp(),updated_at=clock_timestamp()
                         WHERE id=? AND ((status='PROCESSING' AND locked_until<=clock_timestamp())
-                        OR (status IN ('PENDING','RETRY_WAIT') AND attempt_count>=max_attempts))
+                        OR (status IN ('PENDING','RETRY_WAIT') AND error_class IS DISTINCT FROM 'RECONCILE' AND attempt_count>=max_attempts))
                         """,t.id);
                 if (count==1) {
                     aggregate(t);
@@ -197,15 +228,18 @@ final class ActionStore {
     }
 
     void finish(Lease l, String error, String note, String url, RateLimitedException limit) {
-        boolean refund = limit!=null && l.version<12;
+        boolean refund = !l.readOnly() && limit!=null && l.version<12;
         boolean malformed = l.previous!=null && l.previous.contains("MALFORMED");
-        boolean retry = refund || l.attempt<l.max && ("RETRYABLE".equals(error)
+        boolean retry = refund || !l.readOnly() && l.attempt<l.max && ("RETRYABLE".equals(error)
                 || "MALFORMED".equals(error) && !malformed);
         String status = error==null ? "SUCCEEDED" : retry ? "RETRY_WAIT" : "DEAD_LETTER";
         int minutes = refund && limit.unguided()
                 ? RetryPolicy.fallbackMinutes(l.previous==null ? null : l.previous.split(":")[0]) : 0;
+        boolean possible = l.possible() || "POSSIBLE".equals(note) || l.readOnly();
+        String classification = error!=null && possible && !retry ? "OUTCOME_UNKNOWN" : error;
         String diagnostic = error==null ? note : (minutes>0 ? "RATE_LIMITED_"+minutes : error)
-                + (malformed && !"MALFORMED".equals(error) ? ":MALFORMED" : "");
+                + (malformed && !"MALFORMED".equals(error) ? ":MALFORMED" : "")
+                + (possible ? ":POSSIBLE" : "");
         owned(l,t -> {
             if (db.update("""
                     UPDATE action_executions SET status=?,error_class=?,last_error=?,external_ref=?,
@@ -215,30 +249,52 @@ final class ActionStore {
                       WHEN ? THEN greatest(statement_timestamp()+interval '10 seconds',
                         least(statement_timestamp()+interval '24 hours',?::timestamptz))
                       ELSE statement_timestamp()+?*interval '1 ms' END
-                    """ + LIVE,status,error,diagnostic,url,refund?1:0,minutes,minutes,refund,
+                    """ + LIVE,status,classification,diagnostic,url,refund?1:0,minutes,minutes,refund,
                     limit==null ? null : Timestamp.from(limit.retryAt()),RetryPolicy.delayMillis(l.attempt),
                     t.id,l.version,l.owner)!=1) throw new Lost();
+            // A previously uncertain comment can discover stale content itself.
+            if ("STALE".equals(error) && possible) db.update("""
+                    UPDATE proposed_actions SET approval_status='STALE',updated_at=clock_timestamp()
+                    WHERE id=? AND approval_status IN ('APPROVED','EXECUTION_FAILED')
+                    """,t.parent);
             aggregate(t);
             return true;
         });
         LOG.info("event=outcome execution={} status={} reason={} retry={} refunded={}",
-                l.target.id,status,error,retry,refund);
+                l.target.id,status,classification,retry,refund);
     }
 
-    UUID retry(UUID id) {
+    UUID retry(UUID id, long generation) { return schedule(id,generation,false); }
+    UUID reconcile(UUID id, long generation) { return schedule(id,generation,true); }
+
+    private UUID schedule(UUID id, long generation, boolean readOnly) {
         var t = targets("e.id=?",repo,id).stream().findFirst().orElseThrow(ReviewStore::conflict);
         return tx.execute(s -> {
             if (!lock(t,false)) throw ReviewStore.conflict();
             try {
-                if (verify(t).stale) throw new Integrity();
+                Work w = verify(t);
+                if (readOnly ? !"POST_COMMENT".equals(w.type) : w.stale) throw new Integrity();
             } catch (Integrity invalid) { throw ReviewStore.conflict(); }
-            if (db.update("""
+            int count = db.update(readOnly ? """
+                    UPDATE action_executions SET status='PENDING',next_run_at=clock_timestamp(),
+                    updated_at=clock_timestamp(),error_class='RECONCILE',last_error='CHECK_ONLY'
+                    WHERE id=? AND lease_version=? AND status='DEAD_LETTER'
+                    AND action_type='POST_COMMENT' AND error_class='OUTCOME_UNKNOWN'
+                    """ : """
                     UPDATE action_executions SET status='PENDING',attempt_count=0,next_run_at=clock_timestamp(),
-                    updated_at=clock_timestamp(),error_class=NULL,last_error=NULL WHERE id=? AND status='DEAD_LETTER'
-                    AND error_class IN ('FATAL','RETRYABLE','RATE_LIMITED','EXPIRED','MALFORMED','CONFLICT')
-                    """,id)==1) {
+                    updated_at=clock_timestamp(),error_class=NULL,last_error=NULL
+                    WHERE id=? AND lease_version=? AND status='DEAD_LETTER'
+                    AND error_class IN ('FATAL','RETRYABLE','RATE_LIMITED','EXPIRED','MALFORMED','CONFLICT','ISSUE_UNAVAILABLE')
+                    """,id,generation);
+            if (count==0) {
+                // A duplicate click on the same still-pending generation is harmless.
+                if (db.queryForList("""
+                        SELECT id FROM action_executions WHERE id=? AND lease_version=? AND status='PENDING'
+                        AND (error_class IS NOT DISTINCT FROM 'RECONCILE')=?
+                        """,id,generation,readOnly).isEmpty()) throw ReviewStore.conflict();
+            } else {
                 aggregate(t);
-                LOG.info("event=manual_retry execution={}",id);
+                LOG.info("event=manual_schedule execution={} generation={} readOnly={}",id,generation,readOnly);
             }
             return t.parent;
         });

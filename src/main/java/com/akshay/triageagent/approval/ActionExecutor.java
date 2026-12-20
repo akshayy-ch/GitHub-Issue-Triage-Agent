@@ -101,14 +101,23 @@ final class ActionExecutor implements AutoCloseable {
     }
 
     record Result(String note, String url) {}
-    static final class Stale extends RuntimeException {}
+    private static final class Uncertain extends RuntimeException {
+        private final RuntimeException failure;
+        Uncertain(RuntimeException failure) { this.failure = failure; }
+    }
+    private static final class Unavailable extends RuntimeException {}
     static final class Conflict extends RuntimeException {}
 
     void execute(Lease l, AtomicBoolean lost) {
         Result result;
         try {
             Work w = store.load(l);
-            result = w.type().equals("POST_COMMENT") ? comment(l,w,lost) : labels(l,w,lost);
+            if (l.readOnly()) {
+                if (!w.type().equals("POST_COMMENT")) throw new Integrity();
+                if (writer.accountId()!=account) throw new FatalException();
+                result = reconcile(w.manifest());
+                if (result==null) throw new Uncertain(new RetryableException());
+            } else result = w.type().equals("POST_COMMENT") ? comment(l,w,lost) : labels(l,w,lost);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return;
@@ -116,7 +125,9 @@ final class ActionExecutor implements AutoCloseable {
             LOG.warn("event=lease_lost execution={}",l.target().id());
             return;
         } catch (RuntimeException failure) {
-            String code = switch (failure) {
+            var cause = failure instanceof Uncertain unknown ? unknown.failure : failure;
+            String code = switch (cause) {
+                case Unavailable ignored -> "ISSUE_UNAVAILABLE";
                 case Integrity ignored -> "INTEGRITY";
                 case Stale ignored -> "STALE";
                 case Conflict ignored -> "CONFLICT";
@@ -126,7 +137,7 @@ final class ActionExecutor implements AutoCloseable {
                 case FatalException ignored -> "FATAL";
                 default -> throw failure;
             };
-            if (!lost.get() && !abandoned) store.finish(l,code,null,null,
+            if (!lost.get() && !abandoned) store.finish(l,code,failure instanceof Uncertain ? "POSSIBLE" : null,null,
                     failure instanceof RateLimitedException throttle ? throttle : null);
             return;
         }
@@ -136,7 +147,12 @@ final class ActionExecutor implements AutoCloseable {
     private Issue fresh(Work w) {
         if (w.stale()) throw new Stale();
         var m = w.manifest();
-        Issue issue = writer.issue(m.issue());
+        Issue issue;
+        try { issue = writer.issue(m.issue()); }
+        catch (GithubFailure unavailable) {
+            if (unavailable.resourceUnavailable()) throw new Unavailable();
+            throw unavailable;
+        }
         if (issue.id()!=w.issueId() || issue.number()!=m.issue()
                 || !base(m).equalsIgnoreCase(issue.url()) || !"open".equals(issue.state())
                 || !m.approvedContentHash().equals(SnapshotHash.content(issue))) throw new Stale();
@@ -161,10 +177,10 @@ final class ActionExecutor implements AutoCloseable {
         var m = w.manifest();
         if (w.stale()) throw new Stale();
         if (writer.accountId()!=account) throw new FatalException();
-        var existing = fresh(w).labels().stream().map(Label::name).toList();
         var allowed = writer.repositoryLabels().stream().map(Label::name).toList();
         var retained = m.labels().stream().filter(allowed::contains)
                 .filter(n -> allowed.stream().filter(n::equalsIgnoreCase).count()==1).toList();
+        var existing = fresh(w).labels().stream().map(Label::name).toList();
         var add = retained.stream().filter(n -> existing.stream().noneMatch(n::equalsIgnoreCase)).toList();
         try { ReviewPolicy.exclusive(groups,add,existing); }
         catch (org.springframework.web.server.ResponseStatusException conflict) { throw new Conflict(); }
@@ -191,6 +207,8 @@ final class ActionExecutor implements AutoCloseable {
         String body = m.comment()+"\n\n"+m.marker();
         fresh(w);
         guard(l,w,lost);
+        store.armPost(l,w);
+        if (abandoned || lost.get() || Thread.currentThread().isInterrupted()) throw new Lost();
         try {
             var posted = writer.postComment(m.issue(),body);
             if (!own(posted,m) || !body.equals(posted.body())) throw new MalformedResponse();
@@ -198,14 +216,17 @@ final class ActionExecutor implements AutoCloseable {
         } catch (RetryableException | FatalException uncertain) {
             if (uncertain instanceof GithubFailure) throw uncertain;
             Thread.sleep(5000);
-            store.load(l);
             try {
+                store.load(l);
                 var found = reconcile(m);
                 if (found!=null) return found;
-            } catch (RetryableException | FatalException unavailable) {
+            } catch (Integrity invalid) {
+                throw new Uncertain(invalid);
+            } catch (RetryableException | FatalException | RateLimitedException unavailable) {
+                // The failed read must not refund or erase the ambiguous POST.
                 LOG.warn("event=reconciliation outcome=unavailable execution={}",l.target().id());
             }
-            throw uncertain;
+            throw new Uncertain(uncertain);
         }
     }
 
@@ -217,9 +238,14 @@ final class ActionExecutor implements AutoCloseable {
         var comments = writer.listComments(m.issue());
         if (comments.stream().anyMatch(c -> c.body().contains(m.marker()) && c.author()==null))
             throw new MalformedResponse();
-        var found = comments.stream().filter(c -> own(c,m)).findFirst();
-        LOG.info("event=reconciliation proposal={} found={}",m.proposalId(),found.isPresent());
-        return found.map(c -> link(m,c)).orElse(null);
+        var found = comments.stream().filter(c -> own(c,m)).toList();
+        LOG.info("event=reconciliation proposal={} matches={}",m.proposalId(),found.size());
+        if (found.isEmpty()) return null;
+        String expected = m.comment()+"\n\n"+m.marker();
+        boolean changed = found.stream().anyMatch(c -> !expected.equals(c.body()));
+        String warning = found.size()>1 ? (changed ? "DUPLICATE_DIVERGED" : "DUPLICATE_EFFECT")
+                : changed ? "CONTENT_DIVERGED" : null;
+        return new Result(warning,link(m,found.getFirst()).url());
     }
 
     private Result link(ApprovedManifest m, Comment c) {

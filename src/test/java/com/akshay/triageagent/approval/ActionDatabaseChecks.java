@@ -84,7 +84,7 @@ public final class ActionDatabaseChecks {
                     assertThat(store.load(second).stale()).isTrue();
                     store.finish(second,"FATAL",null,null,null);
                     assertThat(status(db)).isEqualTo("STALE");
-                    assertThatThrownBy(() -> store.retry(second.target().id())).isInstanceOf(ResponseStatusException.class);
+                    assertThatThrownBy(() -> store.retry(second.target().id(),second.version())).isInstanceOf(ResponseStatusException.class);
                     return;
                 }
                 store.finish(second,null,null,null,null);
@@ -106,8 +106,8 @@ public final class ActionDatabaseChecks {
                         store.finish(first,"FATAL",null,null,null);
                         assertThat(status(db)).isEqualTo("EXECUTION_FAILED");
                         try (var pool = Executors.newFixedThreadPool(2)) {
-                            var a = pool.submit(() -> store.retry(key));
-                            var b = pool.submit(() -> store.retry(key));
+                            var a = pool.submit(() -> store.retry(key,first.version()));
+                            var b = pool.submit(() -> store.retry(key,first.version()));
                             assertThat(a.get()).isEqualTo(b.get());
                         }
                         assertThat(status(db)).isEqualTo("APPROVED");
@@ -121,7 +121,7 @@ public final class ActionDatabaseChecks {
                     case "partial" -> {
                         store.finish(first,"STALE",null,null,null);
                         assertThat(status(db)).isEqualTo("STALE");
-                        assertThatThrownBy(() -> store.retry(key)).isInstanceOf(ResponseStatusException.class);
+                        assertThatThrownBy(() -> store.retry(key,first.version())).isInstanceOf(ResponseStatusException.class);
                     }
                     default -> {
                         var lease = first;
@@ -147,7 +147,7 @@ public final class ActionDatabaseChecks {
         }
         assertThatThrownBy(() -> store.load(first)).isInstanceOf(Integrity.class);
         store.finish(first,"INTEGRITY",null,null,null);
-        assertThatThrownBy(() -> store.retry(key)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> store.retry(key,first.version())).isInstanceOf(ResponseStatusException.class);
     }
 
     private static String status(JdbcTemplate db) {

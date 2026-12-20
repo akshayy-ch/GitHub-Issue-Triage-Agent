@@ -65,9 +65,49 @@ class ApprovalWebTests {
         mvc.perform(post(path).with(user(42)).with(csrf().useInvalidToken())).andExpect(status().isForbidden());
         mvc.perform(post(path).with(user(99)).with(csrf())).andExpect(status().isForbidden());
         verifyNoInteractions(actions);
-        when(actions.retry(id)).thenReturn(id);
-        mvc.perform(post(path).with(user(42)).with(csrf())).andExpect(redirectedUrl(url+"/executions"));
-        verify(actions).retry(id);
+        when(actions.retry(id,4L)).thenReturn(id);
+        mvc.perform(post(path).with(user(42)).with(csrf()).param("lease_version","4")).andExpect(redirectedUrl(url+"/executions"));
+        verify(actions).retry(id,4L);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"retry","reconcile"})
+    void generationRequired(String operation) throws Exception {
+        String path = "/executions/"+id+"/"+operation;
+        for (String invalid : List.of("", "-1","01"," 2","1.0","+1","9223372036854775808")) {
+            mvc.perform(post(path).with(user(42)).with(csrf()).param("lease_version",invalid))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(post(path).with(user(42)).with(csrf())).andExpect(status().isBadRequest());
+        mvc.perform(post(path).with(user(42)).with(csrf()).param("lease_version","1","1"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(path).with(user(99)).with(csrf()).param("lease_version","1")).andExpect(status().isForbidden());
+        mvc.perform(post(path).with(user(42)).param("lease_version","1")).andExpect(status().isForbidden());
+        verifyNoInteractions(actions);
+    }
+
+    @Test void recoveryFormOnlyOffersReadOnlyCheck() throws Exception {
+        when(store.executions(id)).thenReturn(List.of(Map.of("id",id,"action_type","POST_COMMENT",
+                "status","DEAD_LETTER","attempt_count",4,"updated_at","today","last_error","raw-secret",
+                "lease_version",7L,"error_class","OUTCOME_UNKNOWN")));
+        var html = mvc.perform(get(url+"/executions").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("OUTCOME_UNKNOWN","may already exist","lease_version","/reconcile","_csrf")
+                .doesNotContain("raw-secret","/retry");
+        when(actions.reconcile(id,7L)).thenReturn(id);
+        mvc.perform(post("/executions/"+id+"/reconcile").with(user(42)).with(csrf()).param("lease_version","7"))
+                .andExpect(redirectedUrl(url+"/executions"));
+        verify(actions).reconcile(id,7L);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"ISSUE_UNAVAILABLE","CONTENT_DIVERGED","DUPLICATE_EFFECT"})
+    void safeOutcomeDiagnostics(String code) throws Exception {
+        boolean failed = code.equals("ISSUE_UNAVAILABLE");
+        when(store.executions(id)).thenReturn(List.of(Map.of("id",id,"action_type","POST_COMMENT",
+                "status",failed?"DEAD_LETTER":"SUCCEEDED","attempt_count",1,"updated_at","today",
+                "last_error",code,"error_class",failed?code:"","lease_version",1L)));
+        var html = mvc.perform(get(url+"/executions").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).contains(failed?"could not return":code.equals("CONTENT_DIVERGED")?"differs":"Multiple");
     }
 
     @Test void executionDiagnosticsAreAllowListed() throws Exception {
@@ -82,7 +122,7 @@ class ApprovalWebTests {
     @AfterAll void close() { if (context != null) context.close(); }
 
     @BeforeEach void setup() {
-        reset(store, reader);
+        reset(store, reader, actions);
         when(reader.repository()).thenReturn(repo);
         when(reader.freshLabels()).thenReturn(List.of(new Label(1,"bug","",""), new Label(2,"feature","","")));
         when(reader.getIssue(1)).thenReturn(issue("Title"));

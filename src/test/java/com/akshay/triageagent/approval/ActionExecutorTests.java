@@ -85,6 +85,38 @@ class ActionExecutorTests {
         verify(store).finish(retry,null,null,url+"#issuecomment-9",null);
     }
 
+    @ParameterizedTest @ValueSource(strings={"title","body","closed","exclusive"})
+    void changeDuringEnumeration(String change) {
+        when(store.load(lease)).thenReturn(work("APPLY_LABELS"));
+        when(writer.repositoryLabels()).thenAnswer(call -> {
+            var changed = switch (change) {
+                case "title" -> issue("New title","body","open");
+                case "body" -> issue("A title","changed","open");
+                case "closed" -> issue("A title","body","closed");
+                default -> issue("A title","body","open",new Label(3,"feature","",""));
+            };
+            when(writer.issue(1)).thenReturn(changed);
+            return List.of(bug);
+        });
+        run();
+        noWrite();
+        verify(store).finish(lease,change.equals("exclusive")?"CONFLICT":"STALE",null,null,null);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"CONTENT_DIVERGED","DUPLICATE_EFFECT","DUPLICATE_DIVERGED"})
+    void existingEffectWarnings(String warning) {
+        var edited = new Comment(9,"Updated\n\n"+manifest.marker(),posted.author(),Instant.EPOCH);
+        var second = new Comment(10,body,posted.author(),Instant.EPOCH);
+        when(writer.listComments(1)).thenReturn(switch (warning) {
+            case "CONTENT_DIVERGED" -> List.of(edited);
+            case "DUPLICATE_EFFECT" -> List.of(posted,second);
+            default -> List.of(edited,second);
+        });
+        run();
+        noWrite();
+        verify(store).finish(lease,null,warning,url+"#issuecomment-9",null);
+    }
+
     @AfterEach void close() { executor.close(); }
 
     @ParameterizedTest @ValueSource(strings={"add","present","removed","exclusive"})

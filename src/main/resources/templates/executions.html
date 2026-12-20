@@ -25,7 +25,12 @@
   <p th:if="${row.status == 'RETRY_WAIT'}" th:text="|Next retry ${row.next_run_at}|"></p>
   <a th:if="${row.external_ref != null}" th:href="${row.external_ref}">View comment on GitHub</a>
   <form th:if="${row.retry}" method="post" th:action="@{/executions/{id}/retry(id=${row.id})}">
+    <input type="hidden" name="lease_version" th:value="${row.lease_version}">
     <button>Retry this action</button>
+  </form>
+  <form th:if="${row.reconcile}" method="post" th:action="@{/executions/{id}/reconcile(id=${row.id})}">
+    <input type="hidden" name="lease_version" th:value="${row.lease_version}">
+    <button>Check for existing comment only</button>
   </form>
 </article>
 </main>

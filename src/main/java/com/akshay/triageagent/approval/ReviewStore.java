@@ -67,7 +67,7 @@ class ReviewStore {
 
     List<Map<String, Object>> executions(UUID proposal) {
         return db.queryForList("""
-                SELECT id,action_type,status,attempt_count,updated_at,next_run_at,external_ref,error_class,last_error
+                SELECT id,action_type,status,lease_version,attempt_count,updated_at,next_run_at,external_ref,error_class,last_error
                 FROM action_executions
                 WHERE proposal_id=? ORDER BY action_type
                 """, proposal);

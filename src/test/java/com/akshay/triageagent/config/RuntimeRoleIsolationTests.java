@@ -68,6 +68,7 @@ public class RuntimeRoleIsolationTests {
             assertThat(context.getEnvironment().getProperty("management.endpoint.configprops.access")).isEqualTo("none");
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class))
                     .hasSize(role.equals("executor") ? 0 : 1);
+            assertThat(context.containsBean("actionExecutor")).isFalse();
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
@@ -126,6 +127,7 @@ public class RuntimeRoleIsolationTests {
             assertThat(context.getEnvironment().getActiveProfiles()).containsExactly("worker");
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class))
                     .hasSize(1);
+            assertThat(context.containsBean("actionExecutor")).isFalse();
             assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).isEmpty();
             assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
             assertThat(context.getBeansOfType(Client.class)).isEmpty();
@@ -248,6 +250,23 @@ public class RuntimeRoleIsolationTests {
     }
 
     @Test
+    void enabledExecutorStartsAndClosesWithoutReaderOrProvider() {
+        var app = application(Map.of("TRIAGE_RUNTIME_ROLE","executor","GITHUB_EXECUTION_TOKEN",MARKER));
+        app.addInitializers(c -> {
+            var ctx = (GenericApplicationContext)c;
+            ctx.registerBean(JdbcTemplate.class, () -> org.mockito.Mockito.mock(JdbcTemplate.class));
+            ctx.registerBean(org.springframework.transaction.PlatformTransactionManager.class,
+                    () -> org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class));
+        });
+        try (var context = app.run("--triage.executor.enabled=true","--triage.executor.account-id=42")) {
+            assertThat(context.containsBean("actionExecutor")).isTrue();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubReader.class)).isEmpty();
+            assertThat(context.getBeansOfType(org.springframework.ai.chat.model.ChatModel.class)).isEmpty();
+            assertThat(context.getBeansOfType(com.akshay.triageagent.github.GithubWriter.class)).hasSize(1);
+        }
+    }
+
+    @Test
     void onlyProvisionedExecutorGetsWriter() {
         try (var context = application(Map.of("TRIAGE_RUNTIME_ROLE", "executor",
                 "GITHUB_EXECUTION_TOKEN", MARKER)).run()) {
@@ -334,6 +353,9 @@ public class RuntimeRoleIsolationTests {
             supplied.putIfAbsent("TRIAGE_REVIEWERS", "42");
             supplied.putIfAbsent("TRIAGE_REVIEW_ORIGIN", "https://review.example.org");
             // This isolated role fixture excludes datasource auto-configuration.
+            application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
+                    org.springframework.transaction.PlatformTransactionManager.class,
+                    () -> org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class)));
             application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
                     JdbcTemplate.class, () -> org.mockito.Mockito.mock(JdbcTemplate.class)));
         }

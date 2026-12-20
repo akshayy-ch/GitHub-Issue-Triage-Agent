@@ -91,6 +91,7 @@ class ApiHealthSecurityConfiguration {
                         "/actuator/health/readiness").permitAll()
                 .requestMatchers(HttpMethod.GET, "/review-denied", "/review.css",
                         "/oauth2/authorization/github", "/login/oauth2/code/github").permitAll()
+                .requestMatchers(HttpMethod.POST, "/executions/*/retry").hasRole("REVIEWER")
                 .requestMatchers("/approvals", "/approvals/**").hasRole("REVIEWER")
                 .anyRequest().denyAll()).build();
     }

@@ -521,6 +521,15 @@ class DurableQueueIT {
         com.akshay.triageagent.approval.ApprovalDatabaseChecks.exercise(api,jdbc,scenario,staging);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"concurrency","expiry","charged","refund","manual","partial","stale","payload","digest",
+            "missing","extra","key","version","audit","parent","identity","repository","malformed","independent"})
+    void actionExecution(String scenario) throws Exception {
+        orderedEvent(0,0);
+        completion(claim(),new AtomicInteger(),RESULT).run();
+        com.akshay.triageagent.approval.ActionDatabaseChecks.exercise(api,jdbc,scenario);
+    }
+
     private void orderedEvent(int revision,int receipt) {
         jdbc.update("""
                 WITH d AS (INSERT INTO webhook_deliveries(delivery_id,event_type,repo_full_name,issue_number,

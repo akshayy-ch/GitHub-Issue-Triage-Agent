@@ -54,6 +54,16 @@ class GithubTests {
         writer = new GithubWriter(client("fixture-write", 3000));
     }
 
+    @Test void executorReadsUseExecutionAccount() {
+        server.stubFor(get("/user").willReturn(okJson("{\"id\":3000000000}")));
+        server.stubFor(get(ISSUE).willReturn(okJson(ITEM.formatted("body"))));
+        server.stubFor(get(LABELS+"1").willReturn(okJson(LABEL)));
+        assertThat(writer.accountId()).isEqualTo(3000000000L);
+        assertThat(writer.issue(3).id()).isEqualTo(2);
+        assertThat(writer.repositoryLabels().getFirst().name()).isEqualTo("bug");
+        server.verify(3,getRequestedFor(anyUrl()).withHeader("Authorization",equalTo("Bearer fixture-write")));
+    }
+
     @Test void snapshotAndQuota() {
         server.stubFor(get(ISSUE).willReturn(okJson(ITEM.formatted("a".repeat(600)))));
         assertThat(reader.getIssue(3).body()).hasSize(600);
@@ -98,6 +108,32 @@ class GithubTests {
 
     private String link(String path) {
         return "<http://127.0.0.1:" + server.port() + path + ">; rel=\"next\"";
+    }
+
+    @Test void ambiguousPostIsVisibleOnSubsequentRead() {
+        String path = COMMENTS+"?per_page=100&page=1";
+        server.stubFor(get(path).inScenario("visibility").whenScenarioStateIs("Started").willReturn(okJson("[]")));
+        server.stubFor(post(COMMENTS).inScenario("visibility").whenScenarioStateIs("Started")
+                .willSetStateTo("recorded").willReturn(okJson(COMMENT).withFixedDelay(1800)));
+        server.stubFor(get(path).inScenario("visibility").whenScenarioStateIs("recorded")
+                .willReturn(okJson("["+COMMENT+"]")));
+        assertThat(writer.listComments(3)).isEmpty();
+        var impatient = new GithubWriter(client("fixture-write",500));
+        assertThatThrownBy(() -> impatient.postComment(3,"marker")).isInstanceOf(RetryableException.class);
+        var found = writer.listComments(3);
+        assertThat(found).hasSize(1);
+        assertThat(found.getFirst().author().id()).isEqualTo(8);
+        assertThat(found.getFirst().body()).isEqualTo("marker");
+        server.verify(1,postRequestedFor(urlEqualTo(COMMENTS)));
+    }
+
+    @Test void fullCommentPageWithoutLinkRequiresAnotherRead() {
+        var path = COMMENTS+"?per_page=100&page=";
+        server.stubFor(get(path+1).willReturn(okJson("["+String.join(",",java.util.Collections.nCopies(100,COMMENT))+"]")));
+        server.stubFor(get(path+2).willReturn(serverError()));
+        assertThatThrownBy(() -> writer.listComments(3)).isInstanceOf(RetryableException.class);
+        server.verify(1,getRequestedFor(urlEqualTo(path+2)));
+        server.verify(0,postRequestedFor(urlEqualTo(COMMENTS)));
     }
 
     @Test void cache() throws Exception {

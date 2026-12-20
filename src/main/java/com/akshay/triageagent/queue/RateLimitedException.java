@@ -24,7 +24,7 @@ public final class RateLimitedException extends RuntimeException {
         }
     }
 
-    boolean unguided() {
+    public boolean unguided() {
         return unguided;
     }
 

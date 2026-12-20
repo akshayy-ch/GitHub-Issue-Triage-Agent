@@ -11,6 +11,12 @@ public final class GithubWriter {
         this.http = http;
     }
 
+    public long accountId() { return id(http.get("/user")); }
+
+    public Issue issue(int number) { return new GithubReader(http).getIssue(number); }
+
+    public List<Label> repositoryLabels() { return new GithubReader(http).freshLabels(); }
+
     private record Labels(List<String> labels) {}
     private record Message(String body) {}
 

@@ -27,12 +27,14 @@ import static com.akshay.triageagent.approval.ReviewPolicy.invalid;
 @Controller
 @Profile("api")
 final class ApprovalController {
+    private final ActionStore actions;
     private final Reviewers reviewers;
     private final ReviewPolicy policy;
     private final ReviewStore store;
     private final Confirmations confirmations;
 
-    ApprovalController(Reviewers reviewers, ReviewPolicy policy, ReviewStore store, Confirmations confirmations) {
+    ApprovalController(Reviewers reviewers, ReviewPolicy policy, ReviewStore store, Confirmations confirmations, ActionStore actions) {
+        this.actions = actions;
         this.reviewers = reviewers;
         this.policy = policy;
         this.store = store;
@@ -62,12 +64,46 @@ final class ApprovalController {
         row.replaceAll((key, value) -> value instanceof String text ? policy.clean(text) : value);
     }
 
+    @PostMapping("/executions/{id}/retry")
+    String retry(@PathVariable UUID id) {
+        reviewers.current();
+        return "redirect:/approvals/" + actions.retry(id) + "/executions";
+    }
+
+    private Map<String,Object> display(Proposal p, Map<String,Object> row) {
+        var safe = new java.util.HashMap<>(row);
+        String url = "https://github.com/" + policy.repo() + "/issues/" + p.number() + "#issuecomment-";
+        if (!"POST_COMMENT".equals(row.get("action_type")) || !"SUCCEEDED".equals(row.get("status"))
+                || !(row.get("external_ref") instanceof String ref)
+                || !ref.matches(java.util.regex.Pattern.quote(url)+"[1-9][0-9]{0,18}")) safe.put("external_ref",null);
+        String code = String.valueOf(row.get("error_class"));
+        String reason = switch (code) {
+            case "STALE" -> "Issue changed or is no longer eligible. Request fresh triage.";
+            case "INTEGRITY" -> "Approval verification failed. Investigate before reapproval.";
+            case "MALFORMED" -> "GitHub returned an invalid response.";
+            case "RATE_LIMITED" -> "GitHub requested a delay.";
+            case "EXPIRED" -> "Lease expired or attempts exhausted.";
+            case "CONFLICT" -> "An exclusive label conflicts with this change.";
+            case "FATAL" -> "Check repository access, account and permissions.";
+            case "RETRYABLE" -> "Temporary GitHub failure. A write may have succeeded.";
+            default -> "";
+        };
+        safe.put("retry", "EXECUTION_FAILED".equals(p.status()) && "DEAD_LETTER".equals(row.get("status"))
+                && !reason.isEmpty() && !Set.of("STALE","INTEGRITY").contains(code));
+        String note = String.valueOf(row.get("last_error"));
+        safe.put("summary", !reason.isEmpty() ? code+" - "+reason
+                : note.matches("(ADDED|NO_OP)_DROPPED_[0-5]") ? note.replace('_',' ') : "");
+        safe.remove("last_error");
+        safe.remove("error_class");
+        return safe;
+    }
+
     @GetMapping("/approvals/{id}/executions")
     String executions(@PathVariable UUID id, Model model) {
         reviewers.current();
         var p = store.read(policy.repo(), id, false);
         model.addAttribute("proposal", p);
-        model.addAttribute("rows", store.executions(p.id()));
+        model.addAttribute("rows", store.executions(p.id()).stream().map(row -> display(p,row)).toList());
         return "executions";
     }
 

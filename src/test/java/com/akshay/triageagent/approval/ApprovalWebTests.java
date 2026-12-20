@@ -31,6 +31,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ApprovalWebTests {
+    private final ActionStore actions = mock(ActionStore.class);
     private final ReviewStore store = mock(ReviewStore.class);
     private final GithubReader reader = mock(GithubReader.class);
     private final UUID id = UUID.randomUUID();
@@ -50,11 +51,32 @@ class ApprovalWebTests {
         var app = RuntimeRoleIsolationTests.application(Map.of("TRIAGE_RUNTIME_ROLE", "api"));
         app.addInitializers(c -> {
             var ctx = (GenericApplicationContext) c;
+            ctx.registerBean("testActions", ActionStore.class, () -> actions, b -> b.setPrimary(true));
             ctx.registerBean("testReader", GithubReader.class, () -> reader, b -> b.setPrimary(true));
             ctx.registerBean("testStore", ReviewStore.class, () -> store, b -> b.setPrimary(true));
         });
         context = app.run("--triage.agent.exclusive-label-groups[0]=bug,feature");
         mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context).apply(springSecurity()).build();
+    }
+
+    @Test void retryRequiresReviewerAndCsrf() throws Exception {
+        String path = "/executions/"+id+"/retry";
+        mvc.perform(post(path).with(user(42))).andExpect(status().isForbidden());
+        mvc.perform(post(path).with(user(42)).with(csrf().useInvalidToken())).andExpect(status().isForbidden());
+        mvc.perform(post(path).with(user(99)).with(csrf())).andExpect(status().isForbidden());
+        verifyNoInteractions(actions);
+        when(actions.retry(id)).thenReturn(id);
+        mvc.perform(post(path).with(user(42)).with(csrf())).andExpect(redirectedUrl(url+"/executions"));
+        verify(actions).retry(id);
+    }
+
+    @Test void executionDiagnosticsAreAllowListed() throws Exception {
+        when(store.executions(id)).thenReturn(List.of(Map.of("id",id,"action_type","POST_COMMENT",
+                "status","SUCCEEDED","attempt_count",1,"updated_at","today","last_error","raw-secret",
+                "external_ref","https://attacker.invalid/")));
+        var html = mvc.perform(get(url+"/executions").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("Charged attempts").doesNotContain("raw-secret","attacker.invalid");
     }
 
     @AfterAll void close() { if (context != null) context.close(); }

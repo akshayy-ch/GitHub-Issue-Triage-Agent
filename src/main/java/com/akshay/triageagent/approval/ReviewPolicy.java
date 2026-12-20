@@ -83,6 +83,10 @@ final class ReviewPolicy {
     }
 
     private void exclusive(List<String> labels, List<String> existing) {
+        exclusive(groups, labels, existing);
+    }
+
+    static void exclusive(List<List<String>> groups, List<String> labels, List<String> existing) {
         for (var group : groups) {
             if (labels.stream().anyMatch(n -> group.stream().anyMatch(n::equalsIgnoreCase))
                     && Stream.concat(labels.stream(), existing.stream())
@@ -108,7 +112,7 @@ final class ReviewPolicy {
 
     static ResponseStatusException invalid() { return new ResponseStatusException(HttpStatus.BAD_REQUEST); }
 
-    private record References(String sha, JsonNode evidence) implements DraftSanitizer.References {
+    record References(String sha, JsonNode evidence) implements DraftSanitizer.References {
         public boolean issue(String number) {
             for (var e : evidence) {
                 if ("ISSUE".equals(e.path("type").asString("")) && number.equals(e.path("ref").asString(""))) return true;

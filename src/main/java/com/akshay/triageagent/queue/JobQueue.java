@@ -4,7 +4,6 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -174,12 +173,7 @@ public final class JobQueue {
         String diagnostic = failure == null ? null : throttle ? "RATE_LIMITED"
                 : failure instanceof FatalException ? "FATAL" : "RETRYABLE";
         Instant retryAt = failure instanceof RateLimitedException limit ? limit.retryAt() : null;
-        int base = switch (job.attempt()) {
-            case 1 -> 10000;
-            case 2 -> 30000;
-            default -> 90000;
-        };
-        int delay = base + ThreadLocalRandom.current().nextInt(base / 5 + 1);
+        int delay = RetryPolicy.delayMillis(job.attempt());
         transaction(() -> {
             lock(job);
             verify(job);
@@ -203,13 +197,7 @@ public final class JobQueue {
             if (refund && failure instanceof RateLimitedException limit && limit.unguided()) {
                 String previous = jdbc.queryForObject("SELECT last_error FROM triage_jobs WHERE id=?",
                         String.class, job.jobId());
-                minutes = switch (previous) {
-                    case "RATE_LIMITED_1" -> 2;
-                    case "RATE_LIMITED_2" -> 4;
-                    case "RATE_LIMITED_4" -> 8;
-                    case "RATE_LIMITED_8", "RATE_LIMITED_16" -> 16;
-                    case null, default -> 1;
-                };
+                minutes = RetryPolicy.fallbackMinutes(previous);
                 detail = "RATE_LIMITED_" + minutes;
             }
             int rows = jdbc.update("""

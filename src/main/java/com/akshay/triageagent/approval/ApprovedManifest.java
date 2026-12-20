@@ -32,7 +32,7 @@ public record ApprovedManifest(UUID proposalId, UUID runId, int revision, String
         }
     }
 
-    private String marker() {
+    public String marker() {
         return "<!-- triage-run:" + runId + ":" + proposalId + " -->";
     }
 

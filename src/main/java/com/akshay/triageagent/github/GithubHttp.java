@@ -86,7 +86,9 @@ final class GithubHttp {
             var response = exchange(client.get().uri(path + "?per_page=100&page={page}", page));
             if (!response.body.isArray() || response.body.size() > 100) throw new MalformedResponse();
             response.body.forEach(result::add);
-            if (!hasNext(response.links, path, page)) return List.copyOf(result);
+            boolean next = hasNext(response.links, path, page);
+            // A full comment page without continuation is ambiguous. Probe the next fixed page.
+            if (!next && !(path.endsWith("/comments") && response.body.size()==100)) return List.copyOf(result);
         }
         throw new FatalException();
     }

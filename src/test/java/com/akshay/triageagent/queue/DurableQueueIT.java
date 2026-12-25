@@ -547,6 +547,20 @@ class DurableQueueIT {
         exerciseDispatch(scenario);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"staleRace","deniedLabel","deletedLabel","recordedTimeout","lateLanding","restart"})
+    void acceptanceBoundaries(String scenario) throws Exception {
+        exerciseDispatch(scenario);
+    }
+
+    @Test
+    void staleReversionRequiresFreshApproval() throws Exception {
+        exerciseDispatch("reversion");
+        orderedEvent(1,1);
+        completion(claim(),new AtomicInteger(),RESULT).run();
+        com.akshay.triageagent.approval.DispatchChecks.verifyFreshApproval(api,jdbc);
+    }
+
     private void exerciseDispatch(String scenario) throws Exception {
         orderedEvent(0,0);
         completion(claim(),new AtomicInteger(),RESULT).run();

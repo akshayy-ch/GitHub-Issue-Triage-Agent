@@ -40,6 +40,7 @@ public final class DispatchChecks {
             """;
     private static final String REFERENCE = "https://github.com/fixture/test/issues/1#issuecomment-9";
     private final JdbcTemplate db;
+    private final ApplicationContext api;
     private final ActionStore store;
     private final WireMockServer server;
     private final ActionExecutor executor;
@@ -61,6 +62,7 @@ public final class DispatchChecks {
     }
 
     private DispatchChecks(ApplicationContext api, JdbcTemplate db, String scenario) {
+        this.api = api;
         this.db = db;
         this.scenario = scenario;
         var repo = new RepositoryProperties("fixture","test");
@@ -72,7 +74,8 @@ public final class DispatchChecks {
         String comment = scenario.equals("sanitize") ? "@other" : "Check";
         review.approve(proposal,new Reviewers.Reviewer(42,"user"),AgentFixtures.open(),
                 new Confirmations.Selection(scenario.equals("extra") ? List.of() : List.of("bug"),comment),null);
-        labels = Set.of("title","body","closed","exclusive","labels","successThenStale","generation").contains(scenario);
+        labels = Set.of("title","body","closed","exclusive","labels","successThenStale","generation",
+                "deniedLabel","deletedLabel","restart","reversion").contains(scenario);
         id = db.queryForObject("SELECT id FROM action_executions WHERE action_type=?",UUID.class,
                 labels ? "APPLY_LABELS" : "POST_COMMENT");
         db.update("UPDATE action_executions SET next_run_at=clock_timestamp()-interval '1 hour' WHERE id=?",id);
@@ -80,9 +83,12 @@ public final class DispatchChecks {
                 "emptyCheck","checkAccount","checkIntegrity","finalThrottle").contains(scenario)) {
             db.update("UPDATE action_executions SET attempt_count=3,lease_version=3 WHERE id=?",id);
         }
+        if (scenario.equals("lateLanding")) {
+            db.update("UPDATE action_executions SET attempt_count=2,lease_version=2 WHERE id=?",id);
+        }
         lease = store.claim("dispatch");
         assertThat(lease.target().id()).isEqualTo(id);
-        sibling = store.claim("sibling");
+        sibling = scenario.equals("restart") ? null : store.claim("sibling");
         body = comment+"\n\n"+store.load(lease).manifest().marker();
         posted = Json.encode(Map.of("id",9,"body",body,"user",Map.of("id",20,"login","executor"),
                 "updated_at","2026-01-01T00:00:00Z"));
@@ -96,7 +102,11 @@ public final class DispatchChecks {
                     }
                 }));
         server.start();
-        executor = new ActionExecutor(store,LoopbackWriter.create(server.port(),repo),AgentFixtures.LIMITS,settings,
+        executor = newExecutor(store,repo,settings);
+    }
+
+    private ActionExecutor newExecutor(ActionStore actions, RepositoryProperties repo, QueueProperties settings) {
+        return new ActionExecutor(actions,LoopbackWriter.create(server.port(),repo),AgentFixtures.LIMITS,settings,
                 new CredentialProperties(null,null,"synthetic-executor",null,null,null),repo,
                 new MockEnvironment().withProperty("triage.agent.exclusive-label-groups[0]","bug,feature"),20);
     }
@@ -112,6 +122,10 @@ public final class DispatchChecks {
         server.stubFor(post(COMMENTS).willReturn(okJson(posted)));
         String expected = "INTEGRITY";
         switch (scenario) {
+            case "reversion" -> { reversion(); return; }
+            case "staleRace" -> { staleRace(); return; }
+            case "deniedLabel","deletedLabel","restart" -> { labelThenComment(); return; }
+            case "recordedTimeout","lateLanding" -> { remoteEffect(); return; }
             case "prior403","priorGuided","priorUnguided","priorExpiry","priorCutoff",
                     "timeout429","timeoutSecondary","malformedThrottle","finalThrottle","readThrottle",
                     "checkGenerations","badClass","badNote","overlap","conflictText","conflictAuthor","edited" -> {
@@ -474,6 +488,198 @@ public final class DispatchChecks {
         assertThat(value("attempt_count")).isEqualTo(Integer.toString(attempts));
         assertThat(db.queryForObject("SELECT status FROM action_executions WHERE id<>?",String.class,id))
                 .isEqualTo(stale?"DEAD_LETTER":"SUCCEEDED");
+    }
+
+    private void rejected(Lease target) {
+        assertThatExceptionOfType(ResponseStatusException.class)
+                .isThrownBy(() -> store.retry(target.target().id(),target.version()))
+                .satisfies(e -> assertThat(e.getStatusCode().value()).isEqualTo(409));
+    }
+
+    private void reversion() throws Exception {
+        server.stubFor(get(ISSUE).willReturn(okJson(SNAPSHOT.replace("A title","Changed"))));
+        execute(lease);
+        execute(sibling);
+        failed("STALE","STALE");
+        var frozen = db.queryForList("SELECT * FROM action_executions ORDER BY id");
+        assertThat(frozen).hasSize(2).allSatisfy(row -> assertThat(row)
+                .containsEntry("status","DEAD_LETTER").containsEntry("error_class","STALE"));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var start = new CyclicBarrier(2);
+            Callable<Void> retry = () -> { start.await(5,TimeUnit.SECONDS); rejected(lease); return null; };
+            var first = pool.submit(retry);
+            var second = pool.submit(retry);
+            first.get(10,TimeUnit.SECONDS);
+            second.get(10,TimeUnit.SECONDS);
+        }
+        server.stubFor(get(ISSUE).willReturn(okJson(SNAPSHOT)));
+        var writer = LoopbackWriter.create(server.port(),new RepositoryProperties("fixture","test"));
+        assertThat(writer.issue(1).title()).isEqualTo("A title");
+        rejected(lease);
+        rejected(sibling);
+        assertThat(store.claim("reverted")).isNull();
+        assertThat(db.queryForList("SELECT * FROM action_executions ORDER BY id")).isEqualTo(frozen);
+        failed("STALE","STALE");
+        noPost();
+    }
+
+    public static void verifyFreshApproval(ApplicationContext api, JdbcTemplate db) {
+        var review = api.getBean(ReviewStore.class);
+        var fresh = db.queryForObject("SELECT id FROM proposed_actions WHERE approval_status='PENDING_APPROVAL'",UUID.class);
+        var old = db.queryForObject("SELECT id FROM proposed_actions WHERE approval_status='STALE'",UUID.class);
+        var history = db.queryForList("SELECT * FROM action_executions ORDER BY id");
+        assertThat(history).hasSize(2);
+        review.approve(review.read("fixture/test",fresh,false),new Reviewers.Reviewer(42,"user"),AgentFixtures.open(),
+                new Confirmations.Selection(List.of("bug"),"Check"),null);
+        assertThat(db.queryForList("SELECT * FROM action_executions WHERE proposal_id=? ORDER BY id",old))
+                .isEqualTo(history);
+        assertThat(db.queryForList("""
+                SELECT n.action_type FROM action_executions n JOIN action_executions o USING(action_type)
+                WHERE n.proposal_id=? AND o.proposal_id=? AND n.id<>o.id AND n.execution_key<>o.execution_key
+                AND n.status='PENDING' AND n.attempt_count=0 AND n.lease_version=0
+                AND n.payload_json->>'approvedContentHash'=o.payload_json->>'approvedContentHash'
+                """,String.class,fresh,old)).containsExactlyInAnyOrder("APPLY_LABELS","POST_COMMENT");
+    }
+
+    private void staleRace() throws Exception {
+        // Hold the production issue lock through the outer commit. Both competing
+        // transactions must already be waiting when the stale outcome becomes visible.
+        var tx = new org.springframework.transaction.support.TransactionTemplate(api.getBean(PlatformTransactionManager.class));
+        tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var contenders = new ArrayList<Future<?>>();
+            tx.executeWithoutResult(s -> {
+                store.finish(lease,"STALE",null,null,null);
+                contenders.add(pool.submit(() -> store.finish(sibling,"FATAL",null,null,null)));
+                contenders.add(pool.submit(() -> rejected(lease)));
+                long deadline = System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+                while (db.queryForObject("""
+                        SELECT count(*) FROM pg_locks w JOIN pg_locks h USING(locktype,database,classid,objid,objsubid)
+                        WHERE h.pid=pg_backend_pid() AND h.locktype='advisory' AND h.granted AND NOT w.granted
+                        """,Integer.class)<2) {
+                    if (System.nanoTime()>deadline) fail("both operations must contend on the issue lock");
+                }
+            });
+            for (var f : contenders) f.get(10,TimeUnit.SECONDS);
+        }
+        failed("STALE","STALE");
+        assertThat(db.queryForMap("SELECT status,error_class FROM action_executions WHERE id=?",sibling.target().id()))
+                .containsEntry("status","DEAD_LETTER").containsEntry("error_class","FATAL");
+        rejected(sibling);
+        assertThat(store.claim("retry")).isNull();
+        noPost();
+    }
+
+    private void labelThenComment() {
+        boolean deleted = scenario.equals("deletedLabel");
+        boolean denied = scenario.equals("deniedLabel");
+        if (deleted) server.stubFor(get(LABELS).willReturn(okJson("[]")));
+        if (denied) server.stubFor(post(ISSUE+"/labels").willReturn(aResponse().withStatus(403)));
+        execute(lease);
+        if (deleted) {
+            noPost();
+            assertThat(value("last_error")).isEqualTo("NO_OP_DROPPED_1");
+        } else exactPost();
+        if (denied) failed("FATAL","EXECUTION_FAILED");
+        else {
+            assertThat(value("status")).isEqualTo("SUCCEEDED");
+            assertThat(parent()).isEqualTo("APPROVED");
+        }
+        var completed = db.queryForMap("SELECT * FROM action_executions WHERE id=?",id);
+        var comment = db.queryForMap("SELECT * FROM action_executions WHERE action_type='POST_COMMENT'");
+        if (scenario.equals("restart")) {
+            assertThat(comment).containsEntry("status","PENDING").containsEntry("attempt_count",0)
+                    .containsEntry("lease_version",0L);
+            executor.close();
+            var repo = new RepositoryProperties("fixture","test");
+            var settings = api.getBean(QueueProperties.class);
+            var replacement = new ActionStore(db,api.getBean(PlatformTransactionManager.class),repo,settings);
+            try (var next = newExecutor(replacement,repo,settings)) {
+                replacement.recover();
+                var pending = replacement.claim("replacement");
+                assertThat(pending.target().id()).isEqualTo(comment.get("id"));
+                next.execute(pending,new AtomicBoolean());
+                assertThat(replacement.claim("again")).isNull();
+            }
+        } else execute(sibling);
+        assertThat(db.queryForMap("SELECT * FROM action_executions WHERE id=?",id)).isEqualTo(completed);
+        assertThat(db.queryForMap("SELECT * FROM action_executions WHERE id=?",comment.get("id")))
+                .containsEntry("execution_key",comment.get("execution_key")).containsEntry("external_ref",REFERENCE)
+                .containsEntry("status","SUCCEEDED").containsEntry("attempt_count",1).containsEntry("lease_version",1L);
+        assertThat(parent()).isEqualTo(denied?"EXECUTION_FAILED":"EXECUTED");
+        server.verify(deleted?1:2,postRequestedFor(anyUrl()));
+        server.verify(1,postRequestedFor(urlEqualTo(COMMENTS)).withRequestBody(equalTo(Json.encode(Map.of("body",body)))));
+    }
+
+    private void remoteEffect() throws Exception {
+        store.finish(sibling,null,null,null,null);
+        boolean late = scenario.equals("lateLanding");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var landed = new CountDownLatch(1);
+        var effects = new CopyOnWriteArrayList<String>();
+        // Keep the HTTP response outstanding beyond the client's real deadline.
+        // Recording the write and publishing it to history are separate events.
+        afterPost = () -> {
+            if (!late) effects.add(posted);
+            entered.countDown();
+            try {
+                if (!release.await(45,TimeUnit.SECONDS)) throw new AssertionError("POST never released");
+                if (late) effects.add(posted);
+                landed.countDown();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var original = pool.submit(() -> execute(lease));
+            try {
+                assertThat(entered.await(15,TimeUnit.SECONDS)).isTrue();
+                assertThat(value("error_class")).isEqualTo("DISPATCHING");
+                if (late) {
+                    expire();
+                    store.recover();
+                    assertThat(value("last_error")).isEqualTo("EXPIRED:POSSIBLE");
+                    var next = store.claim("replacement");
+                    assertThat(next.attempt()).isEqualTo(4);
+                    assertThat(next.possible()).isTrue();
+                    // An incomplete listing cannot authorize dispatch. A complete
+                    // but lagging empty listing would still carry duplicate risk.
+                    server.stubFor(get(HISTORY).willReturn(okJson("[]").withHeader("Link","invalid")));
+                    execute(next);
+                    failed("OUTCOME_UNKNOWN","EXECUTION_FAILED");
+                    rejected(next);
+                    assertThat(effects).isEmpty();
+                    assertThat(store.claim("blind")).isNull();
+                } else {
+                    original.get(20,TimeUnit.SECONDS);
+                    assertThat(effects).containsExactly(posted);
+                    assertThat(value("status")).isEqualTo("RETRY_WAIT");
+                    assertThat(value("last_error")).isEqualTo("RETRYABLE:POSSIBLE");
+                    assertThat(parent()).isEqualTo("APPROVED");
+                }
+                server.verify(2,getRequestedFor(urlEqualTo(HISTORY)));
+            } finally { release.countDown(); }
+            assertThat(landed.await(10,TimeUnit.SECONDS)).isTrue();
+            original.get(20,TimeUnit.SECONDS);
+        }
+        assertThat(effects).containsExactly(posted);
+        server.stubFor(get(HISTORY).willReturn(okJson("["+effects.getFirst()+"]")));
+        if (late) {
+            failed("OUTCOME_UNKNOWN","EXECUTION_FAILED");
+            store.reconcile(id,4);
+        } else db.update("UPDATE action_executions SET next_run_at=clock_timestamp() WHERE id=?",id);
+        var check = store.claim("visible");
+        assertThat(check.readOnly()).isEqualTo(late);
+        execute(check);
+        assertThat(value("status")).isEqualTo("SUCCEEDED");
+        assertThat(value("external_ref")).isEqualTo(REFERENCE);
+        assertThat(value("attempt_count")).isEqualTo(late?"4":"2");
+        assertThat(value("lease_version")).isEqualTo(late?"5":"2");
+        assertThat(parent()).isEqualTo("EXECUTED");
+        server.verify(3,getRequestedFor(urlEqualTo(HISTORY)));
+        exactPost();
     }
 
     private void generation() {

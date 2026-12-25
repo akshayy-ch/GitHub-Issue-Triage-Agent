@@ -343,6 +343,7 @@ public class RuntimeRoleIsolationTests {
         var application = new SpringApplication(TriageAgentApplication.class);
         useTestProbe(application, budget -> SchemaRequirement.State.READY);
         var supplied = new HashMap<>(variables);
+        supplied.put("TRIAGE_OPERATIONS_PROBE","false");
         if (!"executor".equals(supplied.get("TRIAGE_RUNTIME_ROLE"))) {
             supplied.putIfAbsent("GITHUB_READ_TOKEN", "fixture-read");
         }
@@ -394,6 +395,20 @@ public class RuntimeRoleIsolationTests {
 
     private static SystemEnvironmentPropertySource systemEnvironment(Map<String, Object> variables) {
         return new SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, variables);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={-1,0,8080,65536})
+    void rejectsUnsafeManagementPort(int port) {
+        var env=apiEnvironment().withProperty("management.server.port",Integer.toString(port));
+        assertThatThrownBy(() -> process(env)).hasMessageContaining("Separate management port required");
+    }
+
+    @org.junit.jupiter.api.Test
+    void forbidsManagementPasswordInWorker() {
+        assertThatThrownBy(()->application(Map.of("TRIAGE_RUNTIME_ROLE","worker",
+                "TRIAGE_OPERATOR_PASSWORD",MARKER)).run()).hasMessageContaining("Operator authentication belongs")
+                .satisfies(RuntimeRoleIsolationTests::assertNoCredentialInStackTrace);
     }
 
     private void process(MockEnvironment environment) {

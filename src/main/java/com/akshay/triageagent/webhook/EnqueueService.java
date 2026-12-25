@@ -74,12 +74,17 @@ public class EnqueueService {
         }
 
         String key = IngestionKeys.job(repository.fullName(), issue.number(), issue.action(), issue.updatedAt());
-        int inserted = jdbc.update("""
+        var inserted = jdbc.queryForList("""
                 INSERT INTO triage_jobs (delivery_id, idempotency_key, issue_updated_at, max_attempts)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT (idempotency_key) WHERE status IN ('PENDING', 'PROCESSING', 'RETRY_WAIT')
-                DO NOTHING
-                """, deliveries.getFirst(), key, Timestamp.from(issue.updatedAt()), queue.maxAttempts());
-        return inserted == 1 ? Result.ENQUEUED : Result.DUPLICATE_ACTIVE_JOB;
+                DO NOTHING RETURNING id
+                """, UUID.class, deliveries.getFirst(), key, Timestamp.from(issue.updatedAt()), queue.maxAttempts());
+        if (!inserted.isEmpty()) {
+            com.akshay.triageagent.observability.Correlation.committed("enqueued",java.util.Map.of(
+                    "deliveryId",com.akshay.triageagent.observability.SafeLog.delivery(deliveryId),
+                    "issueNumber",Integer.toString(issue.number()),"jobId",inserted.getFirst().toString()));
+        }
+        return !inserted.isEmpty() ? Result.ENQUEUED : Result.DUPLICATE_ACTIVE_JOB;
     }
 }

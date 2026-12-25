@@ -124,7 +124,9 @@ class TriageAgentApplicationIT {
                 assertThat(context.getBean(Flyway.class).getConfiguration().isValidateOnMigrate()).isTrue();
             }
             assertExternalClientsInactive(context);
-            URI base = apiAddress(context);
+            assertThat(get(http, apiAddress(context), "/actuator/health").statusCode()).isEqualTo(403);
+            assertThat(get(http, apiAddress(context), "/actuator/metrics").statusCode()).isEqualTo(403);
+            URI base = managementAddress(context);
             assertStatus(http, base, "/actuator/health", 200, "UP");
             assertStatus(http, base, "/actuator/health/liveness", 200, "UP");
             assertStatus(http, base, "/actuator/health/readiness", 200, "UP");
@@ -281,11 +283,11 @@ class TriageAgentApplicationIT {
             "DELETE FROM public.flyway_schema_history WHERE version = '3'",
             "UPDATE public.flyway_schema_history SET version = '2' WHERE version = '3'",
             "UPDATE public.flyway_schema_history SET script = 'fixture-untrusted-marker' WHERE version = '2'",
-            "UPDATE public.flyway_schema_history SET installed_rank = 11 WHERE version = '2'",
+            "UPDATE public.flyway_schema_history SET installed_rank = 13 WHERE version = '2'",
             """
             INSERT INTO public.flyway_schema_history
                 (installed_rank, version, description, type, script, installed_by, execution_time, success)
-            VALUES (11, '11', 'future', 'SQL', 'V11__future.sql', 'fixture', 1, true)
+            VALUES (13, '13', 'future', 'SQL', 'V13__future.sql', 'fixture', 1, true)
             """,
             "DROP TABLE public.action_executions",
             "DROP TABLE public.model_invocations",
@@ -346,7 +348,7 @@ class TriageAgentApplicationIT {
     void databaseOutageAffectsReadinessAndRecoversInTheSameApiContext() throws Exception {
         try (var context = application(RuntimeRole.API, TEST_PASSWORD).run();
              var http = newHttpClient()) {
-            URI base = apiAddress(context);
+            URI base = managementAddress(context);
             assertStatus(http, base, "/actuator/health/readiness", 200, "UP");
             var containerId = POSTGRES.getContainerId();
             int port = POSTGRES.getMappedPort(5432);
@@ -362,7 +364,7 @@ class TriageAgentApplicationIT {
             assertThat(POSTGRES.getMappedPort(5432)).isEqualTo(port);
             await("API readiness recovery", Duration.ofSeconds(20),
                     () -> get(http, base, "/actuator/health/readiness").statusCode() == 200);
-            assertThat(apiAddress(context)).isEqualTo(base);
+            assertThat(managementAddress(context)).isEqualTo(base);
             assertStatus(http, base, "/actuator/health/readiness", 200, "UP");
             assertStatus(http, base, "/actuator/health", 200, "UP");
         }
@@ -453,7 +455,7 @@ class TriageAgentApplicationIT {
         // PostgreSQL orders NaN above every finite numeric. Reproduce V7, then restore the fixture.
         assertThat(jdbc.update("UPDATE model_invocations SET usd_per_million='NaN', reserved_cost='NaN', accounted_cost='NaN'")).isOne();
         jdbc.update("UPDATE model_invocations SET usd_per_million=1,reserved_cost=1,accounted_cost=1");
-        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isEqualTo(5);
         assertSuccessfulMigrations(jdbc);
         for (String column : List.of("usd_per_million", "reserved_cost", "accounted_cost")) {
             for (String value : List.of("NaN", "Infinity", "-Infinity", "0", "-1")) {
@@ -484,7 +486,7 @@ class TriageAgentApplicationIT {
         UUID delivery = insertDelivery(jdbc, "upgrade", "issues", "opened", 42);
         UUID job = jdbc.queryForObject(JOB_INSERT + " RETURNING id", UUID.class, delivery, "c".repeat(64));
         UUID run = insertRun(jdbc, job, 1L);
-        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isEqualTo(4);
+        assertThat(Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate().migrationsExecuted).isEqualTo(6);
         assertSuccessfulMigrations(jdbc);
         assertThat(jdbc.queryForObject("SELECT snapshot_json IS NULL AND replay_hash IS NULL FROM triage_runs WHERE id=?",
                 Boolean.class, run)).isTrue();
@@ -523,7 +525,7 @@ class TriageAgentApplicationIT {
             var history = assertSuccessfulMigrations(jdbc(context));
             for (String name : new String[]{"V1__webhook_deliveries.sql", "V2__triage_jobs.sql",
                     "V3__triage_runs.sql", "V4__tool_invocations.sql",
-                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql", "V8__accounting_integrity.sql", "V9__issue_proposal_staging.sql", "V10__event_order_immutability.sql"}) {
+                    "V5__proposed_actions.sql", "V6__action_executions.sql", "V7__model_invocations.sql", "V8__accounting_integrity.sql", "V9__issue_proposal_staging.sql", "V10__event_order_immutability.sql","V11__operational_accounting.sql","V12__operations_state.sql"}) {
                 try (var resource = new ClassPathResource("db/migration/" + name).getInputStream()) {
                     Files.copy(resource, copies.resolve(name));
                 }
@@ -1227,7 +1229,11 @@ class TriageAgentApplicationIT {
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
                         "version", "9", "script", "V9__issue_proposal_staging.sql", "success", true)),
                 row -> assertThat(row).containsAllEntriesOf(Map.of(
-                        "version", "10", "script", "V10__event_order_immutability.sql", "success", true)));
+                        "version", "10", "script", "V10__event_order_immutability.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "11", "script", "V11__operational_accounting.sql", "success", true)),
+                row -> assertThat(row).containsAllEntriesOf(Map.of(
+                        "version", "12", "script", "V12__operations_state.sql", "success", true)));
         return history;
     }
 
@@ -1377,6 +1383,12 @@ class TriageAgentApplicationIT {
         throw new AssertionError("Timed out waiting for " + description);
     }
 
+    private static URI managementAddress(ConfigurableApplicationContext context) {
+        assertThat(context.getEnvironment().getRequiredProperty("local.management.port")).isNotEqualTo(
+                context.getEnvironment().getRequiredProperty("local.server.port"));
+        return URI.create("http://127.0.0.1:" + context.getEnvironment().getRequiredProperty("local.management.port"));
+    }
+
     private static URI apiAddress(ConfigurableApplicationContext context) {
         int port = ((ServletWebServerApplicationContext) context).getWebServer().getPort();
         assertThat(port).isPositive();
@@ -1410,7 +1422,7 @@ class TriageAgentApplicationIT {
         insertProposal(jdbc,insertRun(jdbc,job,1),job,"PENDING_APPROVAL");
         String query="SELECT j.id,j.issue_updated_at,d.received_at,d.repository_key FROM triage_jobs j JOIN webhook_deliveries d ON d.id=j.delivery_id";
         var before=jdbc.queryForList(query);
-        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isOne();
+        assertThat(Flyway.configure().dataSource(source).load().migrate().migrationsExecuted).isEqualTo(3);
         rejected(()->jdbc.update("UPDATE triage_jobs SET issue_updated_at=issue_updated_at+interval '1 second'"),
                 "23514","immutable_job_event");
         rejected(()->jdbc.update("UPDATE webhook_deliveries SET received_at=received_at+interval '1 second'"),

@@ -138,7 +138,7 @@ try {
     if ((Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash -ne $JarSha256) { throw 'Build' }
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=Join-Path $env:JAVA_HOME 'bin\java.exe'
-    $start.Arguments='-jar "'+$jar+'" --spring.output.ansi.enabled=never --logging.level.com.akshay.triageagent.approval.ActionStore=INFO --logging.pattern.console=M8|%level|%logger|%msg%n'
+    $start.Arguments='-jar "'+$jar+'" --spring.output.ansi.enabled=never --logging.level.com.akshay.triageagent.approval.ActionStore=INFO --triage.attended=true'
     Write-Host 'M8 LOCAL MONITOR ARMED | Stay present. Ctrl+C stops the foreground executor.'
     $code=Invoke-M8MonitoredChild $start { param($eventText) Show-M8Alert $eventText }
     Write-Host "M8 MONITOR ENDED | Child exit $code. Verify the execution audit."

@@ -183,7 +183,7 @@ public final class RunContext {
         boolean invalid=response != null && (!known || excess || version == null || !(version.equals(pricing.model())
                 || version.equals("models/" + pricing.model())));
         try {
-            journal.reconcile(r, new Observation(state, usage, version, status, millis, charge));
+            journal.reconcile(r, new Observation(state, usage, version, status, millis, charge, invalid));
         } catch (org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException
                  | IllegalStateException database) {
             job.check();

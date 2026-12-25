@@ -11,7 +11,7 @@ record FakeProcessor(JobQueue queue, WorkerProperties settings) implements Triag
         if (job.issueNumber() == null) {
             throw new FatalException();
         }
-        MDC.put("runId", queue.startRun(job).toString());
+        job.started(queue.startRun(job));
         for (int left = settings.fakeMillis(); left > 0; left -= 100) {
             job.check();
             Thread.sleep(Math.min(left, 100));

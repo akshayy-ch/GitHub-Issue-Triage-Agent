@@ -18,9 +18,11 @@ final class FlywaySchemaRequirement implements SchemaRequirement {
             new Migration("7", "V7__model_invocations.sql"),
             new Migration("8", "V8__accounting_integrity.sql"),
             new Migration("9", "V9__issue_proposal_staging.sql"),
-            new Migration("10", "V10__event_order_immutability.sql"));
+            new Migration("10", "V10__event_order_immutability.sql"),
+            new Migration("11", "V11__operational_accounting.sql"),
+            new Migration("12", "V12__operations_state.sql"));
 
-    private static final int REQUIRED_TABLES = 7;
+    private static final int REQUIRED_TABLES = 10;
 
     // Check Flyway 12.11's PostgreSQL column types before reading even an empty history.
     private static final String HISTORY_SHAPE = """
@@ -47,7 +49,7 @@ final class FlywaySchemaRequirement implements SchemaRequirement {
             SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public' AND c.relkind = 'r'
               AND c.relname IN ('webhook_deliveries', 'triage_jobs', 'triage_runs', 'tool_invocations',
-                                'proposed_actions', 'action_executions', 'model_invocations')
+                                'proposed_actions', 'action_executions', 'model_invocations','operational_totals','operational_state','alert_state')
             """;
 
     @Override

@@ -1,6 +1,7 @@
 package com.akshay.triageagent.approval;
 
 import java.util.*;
+import com.akshay.triageagent.observability.Correlation;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -44,6 +45,10 @@ final class ActionExecutor implements AutoCloseable {
             Thread.ofPlatform().daemon().name("action-heartbeat-",0).factory());
     private final AtomicBoolean closing = new AtomicBoolean();
     private volatile boolean abandoned;
+    private com.akshay.triageagent.observability.PollHealth polls = new com.akshay.triageagent.observability.PollHealth();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void pollHealth(com.akshay.triageagent.observability.PollHealth health) { polls = health; }
 
     ActionExecutor(ActionStore store, GithubWriter writer, AgentProperties settings, QueueProperties queue,
                    CredentialProperties credentials, RepositoryProperties repository, Environment env,
@@ -67,21 +72,32 @@ final class ActionExecutor implements AutoCloseable {
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
         workers.scheduleWithFixedDelay(() -> safely(store::recover),0,10000,MILLISECONDS);
-        for (int i=0;i<2;i++) workers.scheduleWithFixedDelay(() -> safely(this::poll),0,500,MILLISECONDS);
+        for (int i=0;i<2;i++) {
+            int lane = i;
+            workers.scheduleWithFixedDelay(() -> safely(() -> poll(lane)),0,500,MILLISECONDS);
+        }
     }
 
     private void safely(Runnable task) {
-        try { task.run(); }
+        try (var root = new Correlation(Map.of())) { task.run(); }
         catch (RuntimeException ex) { LOG.warn("event=executor_interrupted category={}",ex.getClass().getSimpleName()); }
     }
 
-    private void poll() {
+    private void poll(int lane) {
         if (closing.get()) return;
         Lease lease = store.claim(owner);
+        polls.completed(lane,lease!=null,1);
         if (lease==null) return;
+        try {
+            var fields = store.context(lease);
+            try (var scope = new Correlation(fields)) { process(lease, fields); }
+        } finally { polls.released(lane); }
+    }
+
+    private void process(Lease lease, Map<String,String> fields) {
         var lost = new AtomicBoolean();
         var beat = beats.scheduleWithFixedDelay(() -> {
-            try { store.heartbeat(lease); }
+            try (var scope = new Correlation(fields)) { store.heartbeat(lease); }
             catch (RuntimeException ex) { lost.set(true); throw ex; }
         },heartbeat,heartbeat,MILLISECONDS);
         try { execute(lease,lost); }
@@ -91,6 +107,7 @@ final class ActionExecutor implements AutoCloseable {
     @Override
     @EventListener(ContextClosedEvent.class)
     public void close() {
+        polls.stop();
         if (!closing.compareAndSet(false,true)) return;
         workers.shutdown();
         try { workers.awaitTermination(30,TimeUnit.SECONDS); }

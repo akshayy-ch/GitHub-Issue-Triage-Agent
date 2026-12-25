@@ -35,6 +35,8 @@ public final class PostgresFixture {
         var environment = new StandardEnvironment();
         var variables = new java.util.HashMap<String, Object>();
         variables.put("TRIAGE_WORKER_ENABLED", "false");
+        variables.put("TRIAGE_OPERATIONS_PROBE", "false");
+        variables.put("TRIAGE_OPERATIONS_EXPECTED_WORKERS","0");
         variables.putAll(extra);
         if (role != RuntimeRole.EXECUTOR) {
             variables.put("GITHUB_READ_TOKEN", "fixture-read");

@@ -34,7 +34,20 @@ final class ActionStore {
         duration = Math.max(1, q.leaseDuration().toMillis());
     }
 
-    record Target(UUID parent, int number, UUID id) {}
+    record Target(UUID parent, int number, UUID id, UUID run, UUID job, String delivery) {
+        Target(UUID parent,int number,UUID id) { this(parent,number,id,null,null,null); }
+
+        Map<String,String> context() {
+            var fields=new HashMap<String,String>();
+            fields.put("issueNumber",Integer.toString(number));
+            fields.put("proposalId",parent.toString());
+            fields.put("executionId",id.toString());
+            if (run!=null) fields.put("runId",run.toString());
+            if (job!=null) fields.put("jobId",job.toString());
+            if (delivery!=null) fields.put("deliveryId",delivery);
+            return fields;
+        }
+    }
     record Lease(Target target, long version, String owner, int attempt, int max, String previous) {
         boolean readOnly() { return "CHECK_ONLY".equals(previous); }
         boolean possible() { return previous!=null && previous.contains("POSSIBLE"); }
@@ -50,9 +63,13 @@ final class ActionStore {
 
     private List<Target> targets(String condition, Object... args) {
         return db.query("""
-                SELECT p.id,p.issue_number,e.id FROM proposed_actions p JOIN action_executions e ON e.proposal_id=p.id
+                SELECT p.id,p.issue_number,e.id,p.run_id,p.job_id,
+                    (SELECT d.delivery_id FROM webhook_deliveries d WHERE d.id=p.delivery_id)
+                FROM proposed_actions p JOIN action_executions e ON e.proposal_id=p.id
                 WHERE p.repository_key=? AND
-                """ + condition, (r,i) -> new Target(r.getObject(1,UUID.class),r.getInt(2),r.getObject(3,UUID.class)), args);
+                """ + condition, (r,i) -> new Target(r.getObject(1,UUID.class),r.getInt(2),r.getObject(3,UUID.class),
+                        r.getObject(4,UUID.class),r.getObject(5,UUID.class),
+                        com.akshay.triageagent.observability.SafeLog.delivery(r.getString(6))), args);
     }
 
     // Discovery is advisory. Recheck identity and eligibility after acquiring locks.
@@ -85,6 +102,13 @@ final class ActionStore {
                   AND attempt_count<max_attempts))
             """;
 
+    Map<String,String> context(Lease lease) {
+        var fields = lease.target.context();
+        fields.put("attempt",Integer.toString(lease.attempt));
+        fields.put("generation",Long.toString(lease.version));
+        return fields;
+    }
+
     Lease claim(String owner) {
         for (var t : targets("e." + DUE + " ORDER BY next_run_at,e.id LIMIT 32",repo)) {
             Lease lease = tx.execute(s -> {
@@ -99,7 +123,7 @@ final class ActionStore {
                         owner,duration,t.id).stream().findFirst().orElse(null);
             });
             if (lease != null) {
-                LOG.info("event=claim execution={} version={}",t.id,lease.version);
+                com.akshay.triageagent.observability.Correlation.committed("claim",context(lease));
                 return lease;
             }
         }
@@ -192,7 +216,8 @@ final class ActionStore {
                 WHERE id=? AND approval_status IN ('APPROVED','EXECUTION_FAILED') AND approval_status<>result.state
                 RETURNING approval_status
                 """,String.class,t.parent,t.parent);
-        if (!changed.isEmpty()) LOG.info("event=rollup proposal={} status={}",t.parent,changed.getFirst());
+        if (!changed.isEmpty()) com.akshay.triageagent.observability.Correlation.committed("rollup",
+                com.akshay.triageagent.observability.Correlation.proposal(db,t.parent,null));
     }
 
     void recover() {
@@ -223,7 +248,8 @@ final class ActionStore {
                         """,t.id);
                 if (count==1) {
                     aggregate(t);
-                    LOG.info("event=recovery execution={}",t.id);
+                    com.akshay.triageagent.observability.Correlation.committed("recovery",
+                            t.context());
                 }
             });
         }
@@ -306,7 +332,8 @@ final class ActionStore {
                         """,id,generation,readOnly).isEmpty()) throw ReviewStore.conflict();
             } else {
                 aggregate(t);
-                LOG.info("event=manual_schedule execution={} generation={} readOnly={}",id,generation,readOnly);
+                com.akshay.triageagent.observability.Correlation.committed("manual_schedule",
+                        t.context());
             }
             return t.parent;
         });

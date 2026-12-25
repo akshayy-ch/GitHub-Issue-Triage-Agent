@@ -19,7 +19,8 @@ final class DatabaseCatalogAssertions {
         assertThat(jdbc.queryForList("""
                 SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
                 """, String.class)).containsExactlyInAnyOrder("flyway_schema_history", "webhook_deliveries",
-                "triage_jobs", "triage_runs", "tool_invocations", "proposed_actions", "action_executions", "model_invocations");
+                "triage_jobs", "triage_runs", "tool_invocations", "proposed_actions", "action_executions", "model_invocations",
+                "operational_totals", "operational_state", "alert_state");
 
         // Verify shared type families without copying all column definitions into the test.
         var columns = jdbc.queryForMap("""
@@ -38,7 +39,7 @@ final class DatabaseCatalogAssertions {
                 WHERE t.relnamespace = 'public'::regnamespace AND t.relkind = 'r'
                     AND t.relname <> 'flyway_schema_history' AND a.attnum > 0 AND NOT a.attisdropped
                 """);
-        assertThat(columns).containsExactlyInAnyOrderEntriesOf(Map.of("generated_ids", 6L, "instants", 18L,
+        assertThat(columns).containsExactlyInAnyOrderEntriesOf(Map.of("generated_ids", 6L, "instants", 24L,
                 "wide_ids", 4L, "documents", 6L, "labels", 2L, "costs", 1L));
     }
 
@@ -120,13 +121,34 @@ final class DatabaseCatalogAssertions {
                 "uq_exec_key action_executions(execution_key) u",
                 "uq_exec_proposal_action action_executions(proposal_id,action_type) u",
                 "idx_exec_due action_executions(next_run_at,created_at) index",
-                "idx_exec_leases action_executions(locked_until) index");
+                "idx_exec_leases action_executions(locked_until) index",
+                "operational_totals_pkey operational_totals(metric,dimension) p",
+                "model_by_reservation model_invocations(reserved_at) index",
+                "model_by_settlement model_invocations(settled_at) index",
+                "terminal_jobs triage_jobs(terminal_at) index",
+                "operational_state_pkey operational_state(instance,signal) p",
+                "operational_freshness operational_state(observed_at) index",
+                "alert_state_pkey alert_state(condition_name) p",
+                "pending_review_age proposed_actions(created_at,id) index",
+                "delivery_retention webhook_deliveries(received_at,id) index",
+                "run_retention triage_runs(completed_at,id) index",
+                "pending_job_age triage_jobs(created_at) index",
+                "pending_execution_age action_executions(created_at) index",
+                "execution_dead_letters action_executions(id) index");
         for (var index : indexes) {
             switch (index.name) {
                 case "uq_active_job" -> index.matches(jdbc, "PENDING", "PROCESSING", "RETRY_WAIT");
                 case "idx_jobs_due", "idx_exec_due" -> index.matches(jdbc, "PENDING", "RETRY_WAIT");
                 case "idx_jobs_leases", "idx_exec_leases" -> index.matches(jdbc, "PROCESSING");
-                case "uq_pending_issue" -> index.matches(jdbc,"PENDING_APPROVAL");
+                case "uq_pending_issue", "pending_review_age" -> index.matches(jdbc, "PENDING_APPROVAL");
+                case "pending_job_age", "pending_execution_age" -> index.matches(jdbc, "PENDING");
+                case "execution_dead_letters" -> index.matches(jdbc, "DEAD_LETTER");
+                case "model_by_reservation", "model_by_settlement", "terminal_jobs" ->
+                        assertThat(index.predicate).as(index.name).isEqualTo("(" + index.keys + " IS NOT NULL)");
+                case "run_retention" ->
+                        assertThat(index.predicate).as(index.name).isEqualTo("(completed_at IS NOT NULL)");
+                case "delivery_retention" ->
+                        assertThat(index.predicate).as(index.name).isEqualTo("(payload_json <> '{}'::jsonb)");
                 case "uq_live_proposal" -> index.matches(jdbc, "PENDING_APPROVAL", "APPROVED");
                 default -> assertThat(index.predicate).as(index.name).isNull();
             }

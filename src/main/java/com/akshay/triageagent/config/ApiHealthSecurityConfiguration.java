@@ -87,8 +87,7 @@ class ApiHealthSecurityConfiguration {
                         .matcher(HttpMethod.POST, "/logout")).logoutSuccessUrl("/review-denied"))
                 .authorizeHttpRequests(requests -> requests
                 .requestMatchers(HmacSignatureFilter.ENDPOINT).permitAll()
-                .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/liveness",
-                        "/actuator/health/readiness").permitAll()
+
                 .requestMatchers(HttpMethod.GET, "/review-denied", "/review.css",
                         "/oauth2/authorization/github", "/login/oauth2/code/github").permitAll()
                 .requestMatchers(HttpMethod.POST, "/executions/*/retry", "/executions/*/reconcile").hasRole("REVIEWER")

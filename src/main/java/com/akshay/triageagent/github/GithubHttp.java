@@ -28,6 +28,11 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 final class GithubHttp {
+    private com.akshay.triageagent.observability.QuotaSnapshot quota;
+    GithubHttp observe(com.akshay.triageagent.observability.QuotaSnapshot snapshot) {
+        quota = snapshot;
+        return this;
+    }
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
@@ -131,6 +136,7 @@ final class GithubHttp {
                 int status = res.getStatusCode().value();
                 var headers = res.getHeaders();
                 long remaining = number(headers.getFirst("X-RateLimit-Remaining"));
+                if (quota!=null) quota.observe(headers.getFirst("X-RateLimit-Resource"),remaining);
                 if (remaining >= 0) LoggerFactory.getLogger(GithubHttp.class).atDebug()
                         .addKeyValue("remaining", remaining).log("GitHub quota");
                 if (status != 200 && status != 201) {

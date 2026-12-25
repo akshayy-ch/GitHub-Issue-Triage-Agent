@@ -64,7 +64,7 @@ public final class HmacSignatureFilter extends OncePerRequestFilter {
         }
         String delivery = single(request, "X-GitHub-Delivery");
         if (!MessageDigest.isEqual(sign(body), HexFormat.of().parseHex(signature, 7, signature.length()))) {
-            LOG.warn("Webhook signature rejected deliveryId={}", TOKEN.matcher(delivery).matches() ? delivery : "invalid");
+            LOG.warn("Webhook signature rejected");
             reject(response, 401, "invalid_signature");
             return;
         }
@@ -72,7 +72,8 @@ public final class HmacSignatureFilter extends OncePerRequestFilter {
             reject(response, 400, "invalid_headers");
             return;
         }
-        String previous = MDC.get("deliveryId");
+        var previous = MDC.getCopyOfContextMap();
+        for (String k : java.util.List.of("jobId","issueNumber","attempt","executionId","proposalId","runId","generation")) MDC.remove(k);
         try {
             MDC.put("deliveryId", delivery);
             request.setAttribute(BODY, body);
@@ -80,9 +81,9 @@ public final class HmacSignatureFilter extends OncePerRequestFilter {
         } finally {
             request.removeAttribute(BODY);
             if (previous == null) {
-                MDC.remove("deliveryId");
+                MDC.clear();
             } else {
-                MDC.put("deliveryId", previous);
+                MDC.setContextMap(previous);
             }
         }
     }

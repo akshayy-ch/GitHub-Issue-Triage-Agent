@@ -14,7 +14,7 @@ import org.springframework.validation.annotation.Validated;
 public record WorkerProperties(
         @DefaultValue("true") boolean enabled,
         @DefaultValue("2") @Min(1) @Max(32) int concurrency,
-        @DefaultValue("2000") @Min(50) @Max(60000) int pollMillis,
+        @DefaultValue("2000") @Min(50) @Max(29000) int pollMillis,
         @DefaultValue("60") @Min(1) @Max(600) int reaperSeconds,
         @DefaultValue("60") @Min(1) @Max(60) int drainSeconds,
         @DefaultValue("12") @Min(1) int throttleClaimLimit,

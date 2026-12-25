@@ -90,8 +90,18 @@ class ApplicationReadinessTests {
             }
             return SchemaRequirement.State.READY;
         });
-        try (var context = app.run()) {
-            var mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context).apply(springSecurity()).build();
+        var management = new java.util.concurrent.atomic.AtomicReference<WebApplicationContext>();
+        app.addListeners((org.springframework.context.ApplicationListener<org.springframework.context.event.ContextRefreshedEvent>)
+                event -> {
+                    if (event.getApplicationContext() instanceof WebApplicationContext web && web.getParent()!=null)
+                        management.set(web);
+                });
+        try (var context = app.run("--server.port=0")) {
+            var publicMvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext)context).apply(springSecurity()).build();
+            publicMvc.perform(get("/actuator/health")).andExpect(status().isForbidden());
+            var mvc = MockMvcBuilders.webAppContextSetup(management.get()).apply(springSecurity())
+                    .defaultRequest(get("/").with(req -> { req.setLocalPort(8081); return req; })).build();
+            mvc.perform(get("/actuator/metrics")).andExpect(status().isUnauthorized());
             mvc.perform(get("/actuator/health")).andExpect(status().isOk())
                     .andExpect(jsonPath("$.status").value("UP"))
                     .andExpect(jsonPath("$.groups").value(containsInAnyOrder("liveness", "readiness")))

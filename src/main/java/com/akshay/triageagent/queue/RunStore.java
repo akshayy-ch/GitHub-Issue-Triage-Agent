@@ -60,9 +60,9 @@ final class RunStore implements RunJournal {
             lockRun();
             if (jdbc.update("""
                 UPDATE model_invocations SET disposition=?,usage_json=?::jsonb,provider_version=?,http_status=?,
-                    latency_ms=?,accounted_cost=? WHERE run_id=? AND turn=? AND disposition='RESERVED'
+                    latency_ms=?,accounted_cost=?,protocol_invalid=? WHERE run_id=? AND turn=? AND disposition='RESERVED'
                 """, o.disposition(), o.usage() == null ? null : Json.encode(o.usage()), o.version(), o.status(),
-                    o.millis(), o.cost(), id, r.turn()) != 1) throw new LostLeaseException();
+                    o.millis(), o.cost(), o.invalid(), id, r.turn()) != 1) throw new LostLeaseException();
             Usage usage = "OBSERVED".equals(o.disposition()) ? o.usage() : null;
             return jdbc.update("""
                 UPDATE triage_runs SET tokens_in=tokens_in+?, tokens_out=tokens_out+?,

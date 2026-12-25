@@ -37,6 +37,13 @@ class ReviewStore {
         this.confirmations = confirmations;
     }
 
+    void recordConflict() {
+        try { db.queryForList("SELECT record_sample('reviews','conflict',1)"); }
+        catch (org.springframework.dao.DataAccessException unavailable) {
+            org.slf4j.LoggerFactory.getLogger(ReviewStore.class).warn("snapshot_failed");
+        }
+    }
+
     static ResponseStatusException conflict() { return new ResponseStatusException(HttpStatus.CONFLICT); }
 
     Map<String, Object> counts(String repo) {
@@ -117,6 +124,9 @@ class ReviewStore {
         args.addAll(List.of(p.id, p.run, p.repo, p.number, p.revision));
         if (db.update("UPDATE proposed_actions SET revision=revision+1,updated_at=clock_timestamp(), "
                 + sql + TARGET, args.toArray()) != 1) throw conflict();
+        com.akshay.triageagent.observability.Correlation.committed(sql.contains("APPROVED") ? "approved" :
+                sql.contains("REJECTED") ? "rejected" : "saved",
+                com.akshay.triageagent.observability.Correlation.proposal(db,p.id,null));
     }
 
     @Transactional(timeout = 5, isolation = Isolation.READ_COMMITTED)

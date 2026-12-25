@@ -50,6 +50,7 @@ public class WebhookController {
                 return reply(202, "ignored_action");
             }
             IssueEvent issue = parsed.get();
+            MDC.put("issueNumber",Integer.toString(issue.number()));
             if (!repository.fullName().equalsIgnoreCase(issue.repository())) {
                 return reply(202, "foreign_repo");
             }

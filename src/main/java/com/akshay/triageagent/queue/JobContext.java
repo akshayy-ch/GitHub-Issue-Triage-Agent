@@ -9,6 +9,10 @@ public record JobContext(UUID jobId, UUID deliveryId, long leaseVersion, int att
         private final AtomicBoolean cancelled = new AtomicBoolean();
 
         private Runnable listener;
+        volatile String delivery;
+        volatile java.util.Map<String,String> context = java.util.Map.of();
+        public Cancellation() {}
+        Cancellation(String external) { delivery = com.akshay.triageagent.observability.SafeLog.delivery(external); }
 
         public synchronized void register(Runnable action) {
             if (listener != null) throw new IllegalStateException("Cancellation already registered");
@@ -27,6 +31,12 @@ public record JobContext(UUID jobId, UUID deliveryId, long leaseVersion, int att
         public boolean cancelled() {
             return cancelled.get();
         }
+    }
+
+    void started(UUID id) {
+        org.slf4j.MDC.put("runId",id.toString());
+        cancellation.context = org.slf4j.MDC.getCopyOfContextMap();
+        org.slf4j.LoggerFactory.getLogger(JobContext.class).info("run_started");
     }
 
     public void check() {

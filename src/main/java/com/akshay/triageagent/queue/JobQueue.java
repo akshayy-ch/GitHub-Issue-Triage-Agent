@@ -66,10 +66,11 @@ public final class JobQueue {
                     ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
                 RETURNING j.id,j.delivery_id,j.lease_version,j.attempt_count,j.max_attempts,
                     (SELECT issue_number FROM webhook_deliveries WHERE id=j.delivery_id),
-                    (SELECT repository_key FROM webhook_deliveries WHERE id=j.delivery_id)
+                    (SELECT repository_key FROM webhook_deliveries WHERE id=j.delivery_id),
+                    (SELECT delivery_id FROM webhook_deliveries WHERE id=j.delivery_id)
                 """, (rs, n) -> new JobContext(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                 rs.getLong(3), rs.getInt(4), rs.getInt(5), rs.getObject(6, Integer.class), rs.getString(7),
-                new JobContext.Cancellation()), owner, leaseMillis).stream().findFirst();
+                new JobContext.Cancellation(rs.getString(8))), owner, leaseMillis).stream().findFirst();
             if (result.isPresent() && stopping.getAsBoolean()) {
                 throw new java.util.concurrent.CancellationException();
             }
@@ -221,7 +222,8 @@ public final class JobQueue {
     static final String EXPIRED = "locked_until <= statement_timestamp()";
 
     int recover() {
-        return transaction(() -> jdbc.queryForObject("""
+        return transaction(() -> {
+            var recovered = jdbc.queryForList("""
                 WITH candidates AS (
                     SELECT id FROM triage_jobs
                     WHERE (status='PROCESSING' AND %s)
@@ -233,12 +235,27 @@ public final class JobQueue {
                         last_error=CASE WHEN status='PROCESSING' THEN 'LEASE_EXPIRED' ELSE 'EXHAUSTED' END,
                         error_class='RETRYABLE', next_run_at=statement_timestamp(), updated_at=statement_timestamp(),
                         locked_by=NULL, locked_until=NULL, last_heartbeat_at=NULL
-                    FROM candidates c WHERE j.id=c.id RETURNING j.id,j.lease_version
+                    FROM candidates c WHERE j.id=c.id RETURNING j.id,j.lease_version,j.delivery_id,j.attempt_count
                 ), finalized AS (
                     UPDATE triage_runs r SET status='FAILED', termination_reason='LEASE_LOST',
                         completed_at=clock_timestamp(), error='LEASE_LOST'
                     FROM recovered j WHERE r.job_id=j.id AND r.lease_version=j.lease_version AND r.status='RUNNING'
-                ) SELECT count(*) FROM recovered
-                """.formatted(EXPIRED), Integer.class));
+                    RETURNING r.id,r.job_id
+                ) SELECT j.id,j.lease_version,j.attempt_count,d.delivery_id,d.issue_number,f.id AS run_id
+                  FROM recovered j JOIN webhook_deliveries d ON d.id=j.delivery_id
+                  LEFT JOIN finalized f ON f.job_id=j.id
+                """.formatted(EXPIRED));
+            for (var row:recovered) {
+                var fields=new java.util.HashMap<String,String>();
+                fields.put("jobId",row.get("id").toString());
+                fields.put("deliveryId",com.akshay.triageagent.observability.SafeLog.delivery((String)row.get("delivery_id")));
+                fields.put("attempt",row.get("attempt_count").toString());
+                fields.put("generation",row.get("lease_version").toString());
+                if (row.get("issue_number")!=null) fields.put("issueNumber",row.get("issue_number").toString());
+                if (row.get("run_id")!=null) fields.put("runId",row.get("run_id").toString());
+                com.akshay.triageagent.observability.Correlation.committed("recovery",fields);
+            }
+            return recovered.size();
+        });
     }
 }

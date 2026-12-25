@@ -88,7 +88,18 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
                 Map.entry("management.endpoint.health.show-details", "never"),
                 Map.entry("management.endpoint.health.show-components", "never")
         ));
+        var process = environment.getPropertySources().get("systemEnvironment");
+        if (role != RuntimeRole.API && process!=null && process.containsProperty("TRIAGE_OPERATOR_PASSWORD")) {
+            throw new IllegalStateException("Operator authentication belongs to API only");
+        }
         if (role == RuntimeRole.API) {
+            int port = environment.getProperty("management.server.port", Integer.class, 8081);
+            if (port < 1 || port > 65535 || port == environment.getProperty("server.port", Integer.class, 8080))
+                throw new IllegalStateException("Separate management port required");
+            boundaries.put("management.server.port", port);
+            boundaries.put("management.server.address", "127.0.0.1");
+            boundaries.put("management.endpoints.web.exposure.include", "health,metrics");
+            boundaries.put("management.endpoints.web.discovery.enabled", false);
             boundaries.putAll(Map.of(
                     "server.servlet.session.cookie.http-only", true,
                     "server.servlet.session.cookie.secure", true,
@@ -108,6 +119,14 @@ public final class RuntimeRoleEnvironmentPostProcessor implements EnvironmentPos
                     "management.endpoint.health.group.readiness.show-components", "never"
             ));
         }
+        boolean attended = environment.getProperty("triage.attended",Boolean.class,false);
+        if (attended && (environment.containsProperty("logging.file.name") || environment.containsProperty("logging.file.path")))
+            throw new IllegalStateException("Attended logging uses the console only");
+        if (attended && role != RuntimeRole.EXECUTOR) throw new IllegalStateException("Executor monitor only");
+        boundaries.put("logging.structured.format.console", "com.akshay.triageagent.observability.SafeLog"
+                + (attended ? "$Attended" : ""));
+        boundaries.put("logging.structured.format.file","com.akshay.triageagent.observability.SafeLog");
+        boundaries.put("spring.main.banner-mode","off");
         environment.getPropertySources().addFirst(new MapPropertySource("triageRuntimeBoundaries", boundaries));
     }
 

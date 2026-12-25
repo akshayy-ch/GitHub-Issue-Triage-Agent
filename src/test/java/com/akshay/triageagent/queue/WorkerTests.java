@@ -22,6 +22,30 @@ import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerTests {
+    @Test void renewalsSeeTheCommittedRunAndNoCallerContext() throws Exception {
+        var queue=mock(JobQueue.class);
+        var delivery=UUID.randomUUID().toString();
+        var job=new JobContext(UUID.randomUUID(),UUID.randomUUID(),1,1,4,42,"fixture/test",new JobContext.Cancellation(delivery));
+        when(queue.claim(anyString(),any())).thenReturn(Optional.of(job));
+        var observed=new java.util.concurrent.CompletableFuture<Map<String,String>>();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (MDC.get("runId")!=null) observed.complete(MDC.getCopyOfContextMap());
+            return null;
+        }).when(queue).heartbeat(job);
+        var settings=new WorkerProperties(true,1,100,60,5,12,1,WorkerProperties.Outcome.SUCCESS);
+        UUID run=UUID.randomUUID();
+        try (var worker=new QueueWorker(queue,ctx -> {
+            ctx.started(run);
+            observed.get(4,java.util.concurrent.TimeUnit.SECONDS);
+            return () -> {};
+        },mock(QueueMetrics.class),settings,20)) {
+            QueueWorker.scoped(Map.of("proposalId",UUID.randomUUID().toString()),worker::dispatch);
+            assertThat(observed.get(5,java.util.concurrent.TimeUnit.SECONDS)).containsExactlyInAnyOrderEntriesOf(
+                    Map.of("jobId",job.jobId().toString(),"deliveryId",delivery,"runId",run.toString(),
+                            "attempt","1","issueNumber","42"));
+        }
+    }
+
     @Test
     void restoresMdcAfterProcessingFailure() {
         var initial = MDC.getCopyOfContextMap();

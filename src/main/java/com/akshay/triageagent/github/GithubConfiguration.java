@@ -14,15 +14,17 @@ import org.springframework.context.annotation.Profile;
 class GithubConfiguration {
     @Bean
     @Profile({"api", "worker"})
-    GithubReader githubReader(RepositoryProperties repository, CredentialProperties credentials) {
-        return new GithubReader(client(repository, credentials.githubReadToken()));
+    GithubReader githubReader(RepositoryProperties repository, CredentialProperties credentials,
+            com.akshay.triageagent.observability.QuotaSnapshot quota) {
+        return new GithubReader(client(repository, credentials.githubReadToken()).observe(quota));
     }
 
     @Bean
     @Profile("executor")
     @ConditionalOnProperty(name = "triage.github.writer-active", havingValue = "true")
-    GithubWriter githubWriter(RepositoryProperties repository, CredentialProperties credentials) {
-        return new GithubWriter(client(repository, credentials.githubExecutionToken()));
+    GithubWriter githubWriter(RepositoryProperties repository, CredentialProperties credentials,
+            com.akshay.triageagent.observability.QuotaSnapshot quota) {
+        return new GithubWriter(client(repository, credentials.githubExecutionToken()).observe(quota));
     }
 
     private GithubHttp client(RepositoryProperties repository, String token) {

@@ -37,6 +37,10 @@ public final class QueueWorker implements AutoCloseable {
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final Set<JobContext> active = ConcurrentHashMap.newKeySet();
     private volatile boolean abandoned;
+    private com.akshay.triageagent.observability.PollHealth polls = new com.akshay.triageagent.observability.PollHealth();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void pollHealth(com.akshay.triageagent.observability.PollHealth health) { polls = health; }
 
     QueueWorker(JobQueue queue, TriageProcessor processor, QueueMetrics metrics,
                 WorkerProperties settings, long heartbeatMillis) {
@@ -55,13 +59,13 @@ public final class QueueWorker implements AutoCloseable {
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
         LOG.info("Starting queue worker owner={} pid={}", owner, ProcessHandle.current().pid());
-        control.scheduleWithFixedDelay(() -> safely(queue::recover), 0, settings.reaperSeconds(), TimeUnit.SECONDS);
-        control.scheduleWithFixedDelay(() -> safely(metrics::refresh), 0, 30, TimeUnit.SECONDS);
+        control.scheduleWithFixedDelay(() -> scoped(Map.of(), () -> safely(queue::recover)), 0, settings.reaperSeconds(), TimeUnit.SECONDS);
+        control.scheduleWithFixedDelay(() -> scoped(Map.of(), () -> safely(metrics::refresh)), 0, 30, TimeUnit.SECONDS);
         control.execute(this::poll);
     }
 
     private void poll() {
-        safely(this::dispatch);
+        scoped(Map.of(), () -> safely(this::dispatch));
         if (!stopping.get()) {
             control.schedule(this::poll, settings.pollMillis() + ThreadLocalRandom.current().nextInt(301),
                     TimeUnit.MILLISECONDS);
@@ -73,13 +77,18 @@ public final class QueueWorker implements AutoCloseable {
     }
 
     void dispatch() {
-        Map<String, String> caller = MDC.getCopyOfContextMap();
+        Map<String, String> caller = Map.of();
         for (int i = 0; i < settings.concurrency() && !stopping.get(); i++) {
             try {
                 // No backlog. A rejected task has never touched the database.
                 pool.execute(() -> scoped(caller, () -> safely(() -> {
                     if (!stopping.get()) {
-                        queue.claim(owner, stopping::get).ifPresent(this::handle);
+                        var claim = queue.claim(owner, stopping::get);
+                        polls.completed(0,claim.isPresent(),settings.concurrency());
+                        if (claim.isPresent()) {
+                            try { handle(claim.get()); }
+                            finally { polls.released(0); }
+                        }
                     }
                 })));
             } catch (RejectedExecutionException fullOrClosed) {
@@ -96,11 +105,12 @@ public final class QueueWorker implements AutoCloseable {
             }
             MDC.put("jobId", job.jobId().toString());
             MDC.put("attempt", Integer.toString(job.attempt()));
-            MDC.put("issueNumber", String.valueOf(job.issueNumber()));
+            if (job.issueNumber()!=null) MDC.put("issueNumber", String.valueOf(job.issueNumber()));
+            if (job.cancellation().delivery!=null) MDC.put("deliveryId",job.cancellation().delivery);
             MDC.remove("runId");
             LOG.info("Claimed job={} lease={} owner={}", job.jobId(), job.leaseVersion(), owner);
-            var context = MDC.getCopyOfContextMap();
-            var pulse = beats.scheduleWithFixedDelay(() -> scoped(context, () -> renew(job)),
+            job.cancellation().context = MDC.getCopyOfContextMap();
+            var pulse = beats.scheduleWithFixedDelay(() -> scoped(job.cancellation().context, () -> renew(job)),
                     heartbeatMillis, heartbeatMillis, TimeUnit.MILLISECONDS);
             try {
                 Exception outcome = null;
@@ -193,6 +203,7 @@ public final class QueueWorker implements AutoCloseable {
     @Override
     @EventListener(ContextClosedEvent.class)
     public void close() {
+        polls.stop();
         if (!stopping.compareAndSet(false, true)) {
             return;
         }

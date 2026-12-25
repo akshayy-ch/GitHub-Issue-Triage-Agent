@@ -60,14 +60,17 @@ final class ProposalStager {
             notes.addFirst(new ValidatedResult.Note("order","APPROVED_WORK_EXISTS"));
         if (jdbc.queryForObject("SELECT commit_sha IS NULL FROM triage_runs WHERE id=?",Boolean.class,run.runId))
             notes.addFirst(new ValidatedResult.Note("snapshot","UNAVAILABLE"));
-        jdbc.update("""
+        var proposal = jdbc.queryForObject("""
                 INSERT INTO proposed_actions(run_id,job_id,proposed_labels,duplicate_issue_number,triage_summary,
                     rationale,evidence_json,draft_comment,confidence,needs_human_triage,issue_snapshot_hash,
                     validation_notes,approval_status)
                 VALUES (?,?,ARRAY(SELECT jsonb_array_elements_text(?::jsonb)),?,?,?,?::jsonb,?,?,?,?,?::jsonb,?)
-                """,run.runId,job.jobId(),Json.encode(result.labels()),result.duplicateOfIssue(),result.summary(),
+                RETURNING id
+                """,java.util.UUID.class,run.runId,job.jobId(),Json.encode(result.labels()),result.duplicateOfIssue(),result.summary(),
                 result.rationale(),Json.encode(result.evidence()),result.draftComment(),result.confidence().name(),
                 result.needsHumanTriage(),hash,Json.encode(notes.stream().limit(64).toList()),stale?"SUPERSEDED":"PENDING_APPROVAL");
+        com.akshay.triageagent.observability.Correlation.committed("staged",
+                com.akshay.triageagent.observability.Correlation.proposal(jdbc,proposal,null));
         if (jdbc.update("""
                 UPDATE triage_runs SET status=?, termination_reason=?,latency_ms=?,completed_at=clock_timestamp()
                 WHERE id=? AND status='RUNNING'

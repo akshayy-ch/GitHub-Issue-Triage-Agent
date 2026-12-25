@@ -200,6 +200,7 @@ final class ApprovalController {
         var comment = required(request, "comment").replace("\r\n", "\n");
         var actions = policy.sanitize(p, labels, selected == null ? List.of() : List.of(selected), comment);
         if (!actions.comment().equals(comment)) {
+            store.recordConflict();
             response.setStatus(409);
             model.addAttribute("warning", "Comment changed for safety. Review the sanitized draft and submit again.");
             return render(p, policy.current(p), labels, actions, model);
@@ -216,6 +217,7 @@ final class ApprovalController {
             if (!value.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) throw invalid();
             ticket = UUID.fromString(value);
         } else if (!SnapshotHash.review(issue).equals(p.snapshot())) {
+            store.recordConflict();
             response.setStatus(409);
             model.addAttribute("ticket", confirmations.issue(ReviewStore.binding(p, actor, issue, actions)));
             return render(p, issue, labels, actions, model);
@@ -248,6 +250,7 @@ final class ApprovalController {
     @ExceptionHandler(ResponseStatusException.class)
     String error(ResponseStatusException error, HttpServletResponse response, Model model) {
         response.setStatus(error.getStatusCode().value());
+        if (response.getStatus()==409) store.recordConflict();
         model.addAttribute("message", switch (response.getStatus()) {
             case 409 -> "Review conflict. Reload the proposal and review the latest issue and actions.";
             case 404 -> "Proposal unavailable.";

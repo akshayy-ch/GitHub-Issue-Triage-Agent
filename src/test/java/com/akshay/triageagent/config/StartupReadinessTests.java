@@ -6,6 +6,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -249,11 +251,71 @@ class StartupReadinessTests {
 
     @Test
     void preservesInterruptedStatus() {
+        var calls = new AtomicInteger();
         Thread.currentThread().interrupt();
         try {
-            assertThatThrownBy(() -> readiness.await(RuntimeRole.API, SETTINGS, budget -> READY))
+            assertThatThrownBy(() -> readiness.await(RuntimeRole.API, SETTINGS, budget -> {
+                calls.incrementAndGet();
+                return READY;
+            }))
+                    .isInstanceOf(IllegalStateException.class)
                     .hasMessage("PostgreSQL startup readiness interrupted");
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(calls).hasValue(0);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void interruptsCallerWhileProbeIsOutstanding() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var exited = new CountDownLatch(1);
+        var settings = new StartupProperties(Duration.ofSeconds(30), Duration.ofSeconds(1));
+        var task = new FutureTask<Void>(() -> {
+            assertThatThrownBy(() -> readiness.await(RuntimeRole.API, settings, budget -> {
+                entered.countDown();
+                try {
+                    if (!release.await(20, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Probe release timed out");
+                    }
+                } catch (InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    exited.countDown();
+                }
+                return READY;
+            })).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("PostgreSQL startup readiness interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            return null;
+        });
+        var caller = Thread.ofPlatform().daemon().start(task);
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            caller.interrupt();
+            task.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            caller.join(5000);
+            assertThat(caller.isAlive()).isFalse();
+            if (entered.getCount() == 0) {
+                assertThat(exited.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void rejectsReadyWhenProbeInterruptsCallerBeforeReturning() {
+        var caller = Thread.currentThread();
+        try {
+            assertThatThrownBy(() -> readiness.await(RuntimeRole.API, SETTINGS, budget -> {
+                caller.interrupt();
+                return READY;
+            })).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("PostgreSQL startup readiness interrupted");
+            assertThat(caller.isInterrupted()).isTrue();
         } finally {
             Thread.interrupted();
         }

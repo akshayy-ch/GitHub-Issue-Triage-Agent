@@ -16,6 +16,7 @@ final class StartupReadiness {
     private static final Duration HEALTH_LIMIT = Duration.ofSeconds(2);
 
     void await(RuntimeRole role, StartupProperties settings, Probe probe) {
+        checkInterrupted();
         LOG.info("Checking authenticated PostgreSQL readiness for {}", role);
         var executor = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
         try {
@@ -33,6 +34,8 @@ final class StartupReadiness {
                 var attempt = executor.submit(() -> probe.check(budget));
                 try {
                     var state = attempt.get(remaining, TimeUnit.NANOSECONDS);
+                    // A completed future can return without observing a pending interrupt.
+                    checkInterrupted();
                     if (System.nanoTime() - started >= timeout) {
                         throw timedOut(schemaPending);
                     }
@@ -80,13 +83,23 @@ final class StartupReadiness {
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("PostgreSQL startup readiness interrupted");
+            throw interrupted();
         } catch (ArithmeticException ignored) {
             throw new IllegalStateException("triage.startup durations exceed the supported clock range");
         } finally {
             // Closing this executor would wait for a driver that ignores cancellation.
             executor.shutdownNow();
         }
+    }
+
+    private static void checkInterrupted() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw interrupted();
+        }
+    }
+
+    private static IllegalStateException interrupted() {
+        return new IllegalStateException("PostgreSQL startup readiness interrupted");
     }
 
     boolean healthy(Probe probe) {

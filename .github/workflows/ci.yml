@@ -27,7 +27,7 @@ jobs:
             .mvn/wrapper/maven-wrapper.properties
       - name: Unit, PostgreSQL integration, chaos tests and full scripted replay
         run: sh ./mvnw -B -ntp -Deval.mode=REPLAY -Deval.split=all clean verify
-      - name: Collect numeric test totals and enforce full replay
+      - name: Collect available test and evaluation diagnostics
         if: always()
         run: |
           python3 - <<'PY'
@@ -36,16 +36,47 @@ jobs:
           root.mkdir(exist_ok=True)
           totals = {}
           for suite in ('surefire', 'failsafe'):
-              reports = [ET.parse(p).getroot() for p in pathlib.Path('target', suite+'-reports').glob('TEST-*.xml')]
-              totals[suite] = {k: sum(int(r.attrib[k]) for r in reports)
-                               for k in ('tests', 'skipped', 'errors', 'failures')}
+              counts = dict.fromkeys(('tests', 'skipped', 'errors', 'failures'), 0)
+              reports = invalid = 0
+              for path in pathlib.Path('target', suite+'-reports').glob('TEST-*.xml'):
+                  try:
+                      attributes = ET.parse(path).getroot().attrib
+                      values = {k: int(attributes[k]) for k in counts}
+                  except (ET.ParseError, OSError, KeyError, ValueError):
+                      invalid += 1
+                      continue
+                  reports += 1
+                  for key, value in values.items():
+                      counts[key] += value
+              totals[suite] = dict(counts, reports=reports, invalid=invalid)
+              print(suite, totals[suite] if reports or invalid else 'unavailable (no XML reports)')
           (root/'test-counts.json').write_text(json.dumps(totals))
-          report = json.loads((root/'eval-report/report.json').read_text())
-          if (report['mode'], report['split']) != ('REPLAY', 'all'):
+          print('Evaluation report:', 'available' if (root/'eval-report/report.json').is_file() else 'unavailable')
+          PY
+      - name: Require passing test suites and complete offline replay
+        if: success()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('build')
+          totals = json.loads((root/'test-counts.json').read_text())
+          for suite in ('surefire', 'failsafe'):
+              counts = totals[suite]
+              if counts['tests'] <= 0 or any(counts[k] for k in ('invalid', 'failures', 'errors', 'skipped')):
+                  raise SystemExit(f'{suite} must have nonempty, complete, passing results')
+          path = root/'eval-report/report.json'
+          if not path.is_file():
+              raise SystemExit('Missing evaluation report after successful Maven verification')
+          def reject_nonfinite(value):
+              raise ValueError('Invalid JSON number')
+          try:
+              report = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_nonfinite)
+          except ValueError:
+              raise SystemExit('Invalid evaluation report JSON')
+          if not isinstance(report, dict) or (report.get('mode'), report.get('split')) != ('REPLAY', 'all'):
               raise SystemExit('Expected offline all-case report')
-          if not all(s['tests'] > 0 for s in totals.values()) or (
-              report['status'], report['completed'], report['expected']) != ('COMPLETE', 46, 46):
-              raise SystemExit('Missing test results or incomplete scripted replay')
+          if (report.get('status'), report.get('completed'), report.get('expected')) != ('COMPLETE', 46, 46):
+              raise SystemExit('Incomplete scripted replay')
           PY
       - name: Validate Compose and build local image
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'

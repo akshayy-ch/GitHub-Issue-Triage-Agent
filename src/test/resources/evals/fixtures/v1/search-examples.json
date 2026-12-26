@@ -1,0 +1,70 @@
+[
+  {
+    "keywords": "duplicate heading anchor",
+    "includeClosed": true,
+    "numbers": [
+      11
+    ]
+  },
+  {
+    "keywords": "watch output loop",
+    "includeClosed": true,
+    "numbers": [
+      12
+    ]
+  },
+  {
+    "keywords": "footnote numbers",
+    "includeClosed": false,
+    "numbers": [
+      13
+    ]
+  },
+  {
+    "keywords": "PDF image spaces",
+    "includeClosed": true,
+    "numbers": [
+      14
+    ]
+  },
+  {
+    "keywords": "Windows preview port",
+    "includeClosed": false,
+    "numbers": [
+      15
+    ]
+  },
+  {
+    "keywords": "draft RSS feed",
+    "includeClosed": false,
+    "numbers": [
+      16
+    ]
+  },
+  {
+    "keywords": "CSV leading zeros",
+    "includeClosed": true,
+    "numbers": [
+      17
+    ]
+  },
+  {
+    "keywords": "backlinks rename watch",
+    "includeClosed": false,
+    "numbers": [
+      18
+    ]
+  },
+  {
+    "keywords": "preview sidebar filter",
+    "includeClosed": false,
+    "numbers": [
+      22
+    ]
+  },
+  {
+    "keywords": "watch output loop",
+    "includeClosed": false,
+    "numbers": []
+  }
+]

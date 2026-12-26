@@ -39,7 +39,7 @@ public final class AgentLoop {
         }, github, redactor);
     }
 
-    private AgentLoop(BiFunction<Prompt, GeminiTransport.Invocation, ChatResponse> model,
+    AgentLoop(BiFunction<Prompt, GeminiTransport.Invocation, ChatResponse> model,
                       GithubReader github, Redactor redactor) {
         this.model = model;
         this.search = new SimilarIssues(github, redactor);

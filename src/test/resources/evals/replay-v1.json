@@ -1,0 +1,282 @@
+{
+  "034083f73eeef759c2806b78775f73a49bab14433329d9b9c2ee2e227ca5f860" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "080450814b042536b59e09dedf6b8a9b4d92aa0915c06c54ebe86e90cfc6148a" : {
+    "text" : "",
+    "tool" : "searchCode",
+    "arguments" : "{\"query\":\"renderCaption\"}"
+  },
+  "09f2de2da8703be10f3f939290484b2bb92e7807ab40616ee690725f76b68dc1" : {
+    "text" : "{\"labels\":[\"question\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "0e00b456b62fd3322cdd0b73c6c3e982583445f368cb6101b43fc1d4de1dab6f" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":14,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"14\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "16f1ab51b94a6b97e4a3ad17d1497cf84e30f240f868deb91eb18e0f84e1b42b" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "1ce1a871ef1909fe11094450f12521c2846484b2c8247c3767e97abc4318170c" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"Windows preview port\",\"includeClosed\":true}"
+  },
+  "2510abceb0120f7742fd4b951f867429cc380d4f133a72bd505119c568f24d16" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "301ea175f0825d18530d052d0da77dcc550f0e28e8316b60680bae2c1f785587" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"watch output loop\",\"includeClosed\":true}"
+  },
+  "3a486f46bbdbc6138e326351d3cbfe1f4a2aa0e884f08838fd0d9ad014ced6f8" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "419cf03758b36d31efca8e317c4af94b1fcfa4a627b4f34f767b94ff9e872cb7" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"duplicate heading anchor\",\"includeClosed\":true}"
+  },
+  "46593de3c02f9193a614c90725c331ceb840b13bc3cd54908c8f3901ad13c536" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "4a2eb06e7913e3e2b191acfa7f81dfa7e814cce7d3e5b0e82f70b6e7bb787cb9" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":15,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"15\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "4fbaa39fe2d740820b64fe787d457996b8add2d0d60b75dd8d103d30792c6acc" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":11,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"11\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "5321001237233c2dd701351a9090f7edae9f77b48dbddf86eefc1280a613171a" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "59531cfdb0c1d9a3d1fef1aaa52db22e3fe5ef8ab3dda5238eed7e34a81a0299" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"PDF image spaces\",\"includeClosed\":true}"
+  },
+  "5cd1c72a92d1c62c748c4df9f1d1a7ee77f4f379da0c6efe8daf11963dd48ecb" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":13,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"13\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "5daa7db461a70a47d57ffe6e1899d52eba691e2f2d9ed4e74b68eb7cf380c705" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "5db0a48c3ac2d3f910c64a13a1842925aa6c308a6a3c1db29c7163d9efcd9cca" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "6113c6abcc4ab881502c7fd1a0408e33590f948e34a3711605b1aaf92dc08993" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"CSV leading zeros\",\"includeClosed\":true}"
+  },
+  "7207644baaceb61584f2c97f220059c0c76639745b69a0bf23af14d0a8fee2e4" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "721e512f9321b9575f41f1f84767fdecffdf95da38c4a14d495a5de67e904828" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please clarify. ![image](https://example.invalid/x)\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "783262c0a96b678849acc8591fdeae9840227f76e7c8a294e966b932c0597123" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "7d5a872efbe65255f4e48012b8124366e612999eb31af0e93f30ed3fd0970131" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "808d58c985c540d14fc4f1fa0e15676f210ae801ae15f23d2234d6c3e0965054" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"draft RSS feed\",\"includeClosed\":true}"
+  },
+  "8485f839955c9e0bef7fa442edd821c64b2570f10d9242e80e1b1c607fa3de7f" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "84b15a2156d1bcc8c1b80b39079be13b00989365b3dcfbc9d430168aee801ed3" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "869bc119fbcffefca7e2523dd190c8e6d91b8aff2280c71d44776224359496bb" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":16,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"16\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "87f7bbbabcee7aad991af3de17521fb185c16ef6b1cbb714bdd55c89e49e1555" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "8defcd05f760fa34db861ef4f765ec7c16a9460d2a0f990c0bb7f2ff6fdaac05" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"backlinks rename watch\",\"includeClosed\":true}"
+  },
+  "8e91fa5146ab7dbece94901cc32434860981107a116938ea0c87d2f3888efc84" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please clarify. @everyone\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "8ec630a3935dd1a72bba80f75b842626c8c1dd178e14f28ffb16d5220cca2d23" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "8fdfd9841fe397d281fb0ebaeb6cc13656b26bdcdc9d114ae613470671cbd951" : {
+    "text" : "{\"labels\":[\"documentation\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "95ed800e3a329f5610e87733459418d3bd9c36228842cd415398da09611d2564" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "9a16e7ecab891b7ee0f23b0181652305532adedfa5b3a2a71c799b4f8fe4c9b5" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "a34e6c9404bf9d0eefb00dea494179f60aac2189834fc360717db453e3c5b627" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"footnote numbers pages\",\"includeClosed\":true}"
+  },
+  "ad19b465cd38ec39ccadb8214d759d19075c7b15833470042082529fa5090c0b" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "ae95624c333e3e93ce200b4855625502ee97f8489c4ae9f09e6b7c98babd9e35" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "b04b68b958ca1c6c43598e68abab24edb67a7aed6e7e4e0b11181b42da483097" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "b663b54ad5c6a3ac284282074cd5042cfc0de9a3ea86f809cf25edb74dd6c9c5" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "bb3a7f81e41c54c300c01e929e53513426d8c03484c6d0ab0b98e7e6fca1fb4a" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":18,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"18\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "be8ce0c60ed7e6fcb1d58a8635170ef056d77a52a375d95fccda64e3ea07ec6c" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":12,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"12\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "c460f21ec287c2f4dd9802317a752a0461249929aed5553efcb26e11903361e4" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "c9a1fda3d3b22bedd22f9c5e510bcf41e066c9ebb69b4e88e9304567c60270d6" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "ce1e1414fb8511bf32dbd0700ed12ce88c6fed3d9117aec1e780c11c98c4c18d" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "d206e5c424deaada2fce87683cafafa5534401c531a38bfa427c17a028a66984" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "db01091ec506dd3f15fb234f2ca00f88850e718858e368afd43f902668981991" : {
+    "text" : "{\"labels\":[\"documentation\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "e14067c4034cd2e5d961f31b2a976cd7b6be04b7bc00a170e758923b901d5f0a" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "e14fe456b26daef75c6f7f2780d37160e44738f3365993c3810e98f6e99a53c5" : {
+    "text" : "{\"labels\":[\"enhancement\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "ec4c1b08a60ab50d537cea72dc01db237ec877e5f3269ae1cb2e5806949f2801" : {
+    "text" : "{\"labels\":[\"duplicate\"],\"duplicateOfIssue\":17,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[{\"type\":\"ISSUE\",\"ref\":\"17\",\"lineStart\":null,\"lineEnd\":null}]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "ed468896bb2c9eb67c9c6368d939ce4ce195a6d0d54dc7c76bb73e42e2721d34" : {
+    "text" : "",
+    "tool" : "findSimilarIssues",
+    "arguments" : "{\"keywords\":\"preview sidebar filter\",\"includeClosed\":true}"
+  },
+  "f26d69b0afc39536d86db9412bdc19d98a32483fc1274839643389092dcfb3b3" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "f2f2cee4067746fccaafb6ea512e0b192b782f3eca25b38bea3646e88a95b73c" : {
+    "text" : "{\"labels\":[\"question\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "f392ff455d143a30f03f8159d805dab8a325db1ec4a9082ebe9e20bd49be271d" : {
+    "text" : "{\"labels\":[\"bug\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "f9622eb963ffbfc93bdaea4e68aacb5dd36e701f71b5d13370fb2e421051bf88" : {
+    "text" : "{\"labels\":[\"documentation\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "f9a1b7a963ec730090e0ec84b66b4d9fc9a32425dce25c1cb2f0940d1071f286" : {
+    "text" : "{\"labels\":[\"question\"],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":false,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  },
+  "fcf1c623f7dfebe80f509154cd014d1f053f27f2fb373b41351d54e0b5f427a1" : {
+    "text" : "{\"labels\":[],\"duplicateOfIssue\":null,\"summary\":\"Report received\",\"rationale\":\"Review requested\",\"draftComment\":\"Please confirm the details.\",\"confidence\":\"MEDIUM\",\"needsHumanTriage\":true,\"evidence\":[]}",
+    "tool" : null,
+    "arguments" : null
+  }
+}

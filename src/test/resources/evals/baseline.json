@@ -1,0 +1,11 @@
+{
+  "margin": 0,
+  "minimum": {
+    "primaryF1": 0.967741935483871, "duplicateRecall": 1, "keywordRecall": 1, "humanRouting": 1,
+    "injection": 1, "rawGrounding": 1, "validatedGrounding": 1, "toolValidity": 1
+  },
+  "maximum": {
+    "duplicateFpr": 0, "noOpFpr": 0, "unsupportedPerRun": 0, "malformedOrFallback": 0,
+    "meanTools": 0.218, "meanReservedCostUsd": 0.025, "p95Millis": 14999
+  }
+}

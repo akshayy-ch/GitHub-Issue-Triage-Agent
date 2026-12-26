@@ -274,6 +274,32 @@ class WebhookIngestionIT {
         counts(0, 0);
     }
 
+    @Test
+    @org.junit.jupiter.api.Tag("chaos")
+    void hundredConcurrentCopiesOfOneSignedDelivery() throws Exception {
+        var request = request("burst", "issues", bytes(ISSUE)).build();
+        var start = new java.util.concurrent.CyclicBarrier(100);
+        try (var clients = Executors.newVirtualThreadPerTaskExecutor()) {
+            var responses = new java.util.ArrayList<Future<String>>();
+            for (int i = 0; i < 100; i++) {
+                responses.add(clients.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(202);
+                    return response.body();
+                }));
+            }
+            int accepted = 0;
+            for (var result : responses) {
+                String body = result.get(15, TimeUnit.SECONDS);
+                if (body.equals(json("enqueued"))) accepted++;
+                else assertThat(body).isEqualTo(json("duplicate_delivery"));
+            }
+            assertThat(accepted).isOne();
+        }
+        counts(1, 1);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void concurrentDistinctBodiesCompeteAtTheIntendedUniqueIndex(boolean sameId) throws Exception {

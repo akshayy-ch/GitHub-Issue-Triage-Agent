@@ -548,7 +548,8 @@ class DurableQueueIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings={"staleRace","deniedLabel","deletedLabel","recordedTimeout","lateLanding","restart"})
+    @ValueSource(strings={"staleRace","deniedLabel","deletedLabel","recordedTimeout","lateLanding","restart",
+            "comment503","restoredPermission"})
     void acceptanceBoundaries(String scenario) throws Exception {
         exerciseDispatch(scenario);
     }
@@ -649,6 +650,59 @@ class DurableQueueIT {
         assertThat(seen).hasSize(50);
         assertThat(count("triage_jobs", "SUCCEEDED")).isEqualTo(50);
         assertThat(count("triage_runs", "COMPLETED")).isEqualTo(50);
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("chaos")
+    void abandonedStagingCanOnlyPublishFromTheReplacementLease() {
+        seed(1);
+        var abandoned = completion(claim(), new AtomicInteger(), RESULT);
+        expire();
+        assertThat(jobs.recover()).isOne();
+        var replacement = claim();
+        assertThat(replacement.attempt()).isEqualTo(2);
+        completion(replacement, new AtomicInteger(), RESULT).run();
+        assertThatThrownBy(abandoned::run).isInstanceOf(LostLeaseException.class);
+        status("SUCCEEDED");
+        assertThat(count("triage_runs", "FAILED")).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM triage_runs WHERE termination_reason='COMPLETED' AND lease_version=2
+                """, Integer.class)).isOne();
+        assertThat(jdbc.queryForList("SELECT approval_status FROM proposed_actions", String.class))
+                .containsExactly("PENDING_APPROVAL");
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("chaos")
+    void burstDrainsWithinWorkerCapacityWithoutLeaseLoss() throws Exception {
+        seed(200);
+        var active = new AtomicInteger();
+        var peak = new AtomicInteger();
+        var firstPair = new CountDownLatch(SETTINGS.concurrency());
+        try (var worker = worker(job -> {
+            peak.accumulateAndGet(active.incrementAndGet(), Math::max);
+            try {
+                firstPair.countDown();
+                if (!firstPair.await(10, SECONDS)) throw new RetryableException();
+                jobs.startRun(job);
+                return () -> jobs.complete(job, () -> {});
+            } finally {
+                active.decrementAndGet();
+            }
+        })) {
+            long deadline = System.nanoTime() + SECONDS.toNanos(90);
+            while (count("triage_jobs", "SUCCEEDED") < 200 && System.nanoTime() < deadline) {
+                worker.dispatch();
+                Thread.sleep(20);
+            }
+        }
+        assertThat(peak.get()).isEqualTo(SETTINGS.concurrency());
+        assertThat(count("triage_jobs", "SUCCEEDED")).isEqualTo(200);
+        assertThat(count("triage_runs", "COMPLETED")).isEqualTo(200);
+        assertThat(jdbc.queryForObject("""
+                SELECT bool_and(attempt_count=1 AND lease_version=1 AND last_error IS NULL)
+                FROM triage_jobs
+                """, Boolean.class)).isTrue();
     }
 
     @RepeatedTest(20)

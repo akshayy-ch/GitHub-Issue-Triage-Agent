@@ -1,0 +1,87 @@
+# Offline by default. Select compose.m11.ingress.yaml explicitly for local API access.
+name: triage-m11-local
+
+x-app: &app
+  image: "${COMPOSE_PROJECT_NAME}-app:local"
+  pull_policy: never
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 150s
+
+x-runtime: &runtime
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/triage
+  SPRING_DATASOURCE_USERNAME: "${M11_DB_USER:?Supply a dedicated local database user}"
+  SPRING_DATASOURCE_PASSWORD: "${M11_DB_PASSWORD:?Supply a new local database password}"
+  TRIAGE_GITHUB_REPOSITORY_OWNER: "${TRIAGE_GITHUB_REPOSITORY_OWNER:?Repository owner required}"
+  TRIAGE_GITHUB_REPOSITORY_NAME: "${TRIAGE_GITHUB_REPOSITORY_NAME:?Repository name required}"
+
+services:
+  postgres:
+    image: postgres:16.16
+    environment:
+      POSTGRES_DB: triage
+      POSTGRES_USER: "${M11_DB_USER:?Dedicated user required}"
+      POSTGRES_PASSWORD: "${M11_DB_PASSWORD:?New password required}"
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -q -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -t 3']
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 20s
+    stop_grace_period: 60s
+
+  api:
+    <<: *app
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *runtime
+      TRIAGE_RUNTIME_ROLE: api
+      TRIAGE_OPERATIONS_PROBE: "false"
+      TRIAGE_REVIEW_ORIGIN: "${TRIAGE_REVIEW_ORIGIN:?Bare HTTPS origin required}"
+      TRIAGE_REVIEWERS: "${TRIAGE_REVIEWERS:?Numeric reviewer IDs required}"
+      GITHUB_WEBHOOK_SECRET: "${M11_WEBHOOK_SECRET:?Webhook secret required}"
+      GITHUB_OAUTH_CLIENT_ID: "${M11_OAUTH_CLIENT_ID:?OAuth client ID required}"
+      GITHUB_OAUTH_CLIENT_SECRET: "${M11_OAUTH_CLIENT_SECRET:?OAuth client secret required}"
+      GITHUB_READ_TOKEN: "${M11_API_READ_TOKEN:?API read token required}"
+
+  worker:
+    <<: *app
+    depends_on:
+      api:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=1g,mode=1777
+    environment:
+      <<: *runtime
+      TRIAGE_RUNTIME_ROLE: worker
+      TRIAGE_OPERATIONS_PROBE: "false"
+      TRIAGE_WORKER_PROCESSOR: fake
+      GITHUB_READ_TOKEN: "${M11_WORKER_READ_TOKEN:?Worker read token required}"
+
+  executor:
+    <<: *app
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *runtime
+      TRIAGE_RUNTIME_ROLE: executor
+      TRIAGE_EXECUTOR_ENABLED: "false"
+      # Inactive executor has no dispatch thread to keep the JVM alive.
+      SPRING_MAIN_KEEPALIVE: "true"
+
+networks:
+  default:
+    internal: true
+
+volumes:
+  postgres_data:

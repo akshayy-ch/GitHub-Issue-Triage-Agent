@@ -122,6 +122,7 @@ public final class DispatchChecks {
         server.stubFor(post(COMMENTS).willReturn(okJson(posted)));
         String expected = "INTEGRITY";
         switch (scenario) {
+            case "comment503","restoredPermission" -> { recoverComment(); return; }
             case "reversion" -> { reversion(); return; }
             case "staleRace" -> { staleRace(); return; }
             case "deniedLabel","deletedLabel","restart" -> { labelThenComment(); return; }
@@ -568,6 +569,37 @@ public final class DispatchChecks {
         rejected(sibling);
         assertThat(store.claim("retry")).isNull();
         noPost();
+    }
+
+    private void recoverComment() {
+        store.finish(sibling,null,null,null,null);
+        var label = db.queryForMap("SELECT * FROM action_executions WHERE action_type='APPLY_LABELS'");
+        assertThat(label).containsEntry("status","SUCCEEDED");
+        boolean ambiguous = scenario.equals("comment503");
+        server.stubFor(post(COMMENTS).willReturn(aResponse().withStatus(ambiguous ? 503 : 403)));
+        execute(lease);
+        exactPost();
+        server.resetRequests();
+        if (ambiguous) {
+            state("RETRY_WAIT","RETRYABLE","RETRYABLE:POSSIBLE",1,1,"APPROVED");
+            delay(10);
+            // The remote effect becomes visible only after the initial reconciliation.
+            server.stubFor(get(HISTORY).willReturn(okJson("["+posted+"]")));
+            execute(due());
+            noPost();
+        } else {
+            failed("FATAL","EXECUTION_FAILED");
+            assertThat(store.claim("automatic")).isNull();
+            server.stubFor(post(COMMENTS).willReturn(okJson(posted)));
+            store.retry(id,lease.version());
+            execute(store.claim("manual"));
+            exactPost();
+        }
+        assertThat(value("status")).isEqualTo("SUCCEEDED");
+        assertThat(value("external_ref")).isEqualTo(REFERENCE);
+        assertThat(parent()).isEqualTo("EXECUTED");
+        assertThat(db.queryForMap("SELECT * FROM action_executions WHERE action_type='APPLY_LABELS'"))
+                .isEqualTo(label);
     }
 
     private void labelThenComment() {

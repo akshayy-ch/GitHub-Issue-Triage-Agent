@@ -1,0 +1,16 @@
+# Local smoke testing only. This additional bridge permits API outbound traffic.
+services:
+  api:
+    networks:
+      - default
+      - ingress
+    ports:
+      - "127.0.0.1:18080:8080"
+
+networks:
+  default:
+    # The base makes this network internal. Omit its host-side bridge address too.
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  ingress:
+    driver: bridge

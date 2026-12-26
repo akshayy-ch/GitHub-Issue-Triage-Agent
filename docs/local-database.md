@@ -29,7 +29,9 @@ Use one IntelliJ Java 21 run configuration for each role. Copy the matching `.en
 | `SPRING_DATASOURCE_USERNAME` | Login matching the initialized database. On a fresh volume this is `POSTGRES_USER`. |
 | `SPRING_DATASOURCE_PASSWORD` | Password for that login. On a fresh volume this is `POSTGRES_PASSWORD`. |
 
-Keep credentials out of the JDBC URL. GitHub, Gemini and OAuth credentials are unnecessary for this setup. Only the API role owns Flyway migrations.
+Keep credentials out of the JDBC URL. Only the API owns Flyway migrations. Start it first against a new development database. Never point a new build at a preserved acceptance database. For an offline startup use different random synthetic hex strings for each empty GitHub field in the API and worker examples. Keep the read probes disabled, worker fake and executor inactive. Do not send events or start OAuth with these placeholders.
+
+The API requires GITHUB_WEBHOOK_SECRET, GITHUB_READ_TOKEN, GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET, TRIAGE_REVIEW_ORIGIN (bare HTTPS origin) and TRIAGE_REVIEWERS (positive numeric IDs separated by commas). Worker requires its own GITHUB_READ_TOKEN. Never load API variables into another role. Use the [runbook](operations.md) before considering any connected deployment.
 
 ## Startup and health
 
@@ -43,7 +45,7 @@ The application sets the JVM-wide timezone to UTC before JDBC connects, regardle
 | `GET /actuator/health/liveness` | JVM liveness. A database outage does not change liveness. |
 | `GET /actuator/health/readiness` | Boot is accepting traffic and an authenticated PostgreSQL probe succeeds. |
 
-The API makes these three responses available without credentials and hides component details. The aggregate also lists the public probe group names. Worker and executor have no HTTP listener. M0 requires no application schema version. API startup still waits for Flyway initialization, and worker and executor run no migrations.
+Query these paths on API management loopback only, for example `Invoke-RestMethod http://127.0.0.1:8081/actuator/health/readiness` on a host JVM. Details are hidden. Worker and executor have no HTTP listener. They check the migrated schema before startup and never run Flyway.
 
 ## Verify with Testcontainers
 

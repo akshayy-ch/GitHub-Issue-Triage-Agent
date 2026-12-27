@@ -11,7 +11,7 @@ An event-driven GitHub issue-triage system that combines bounded LLM tool callin
 
 ![Reviewer workspace overview](docs/screenshots/overview.png)
 
-*Synthetic demonstration of the reviewer interface for `sample-org/sandbox`.* [View the complete screenshot gallery](docs/screenshots/README.md).
+*Synthetic demonstration of the reviewer interface for `sample-org/sandbox`.* [View the complete screenshot gallery](docs/screenshots/README.md)..
 
 ## Engineering Highlights
 

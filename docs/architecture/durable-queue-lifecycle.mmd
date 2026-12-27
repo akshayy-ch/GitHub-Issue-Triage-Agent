@@ -1,0 +1,24 @@
+%%{init: {"theme":"base","themeVariables":{"background":"#ffffff","primaryColor":"#edf2fa","primaryTextColor":"#17365d","primaryBorderColor":"#31577f","lineColor":"#52657a","actorBkg":"#edf2fa","actorTextColor":"#17365d","noteBkgColor":"#fff4d8","noteTextColor":"#593d09"}}}%%
+flowchart LR
+    P["PENDING"]:::db
+    C["PROCESSING"]:::app
+    R["RETRY_WAIT"]:::db
+    S["SUCCEEDED"]:::db
+    K["SKIPPED"]:::db
+    D["DEAD_LETTER"]:::fail
+    P -->|"Due: atomic claim"| C
+    R -->|"Due: atomic reclaim"| C
+    C -->|"Heartbeat renews live lease"| C
+    C -->|"Finish under live lease"| S
+    C -->|"Issue excluded"| K
+    C -->|"Retryable failure: schedule backoff<br/>or expired lease with attempts left"| R
+    C -->|"Fatal failure or exhausted attempts"| D
+    P -->|"Recovery detects exhausted attempts"| D
+    R -->|"Recovery detects exhausted attempts"| D
+    N["Claim locks one eligible row with SKIP LOCKED and increments attempt_count and lease_version.<br/>Renewal and completion require the current version and an unexpired lease."]
+    N -.- C
+    classDef app fill:#17365d,color:#fff,stroke:#17365d
+    classDef db fill:#def4f0,color:#094c49,stroke:#25776f
+    classDef ai fill:#f0eafb,color:#47236a,stroke:#8055a0
+    classDef human fill:#fff4d8,color:#593d09,stroke:#ae8137
+    classDef fail fill:#fbe9e8,color:#732f32,stroke:#ac6567

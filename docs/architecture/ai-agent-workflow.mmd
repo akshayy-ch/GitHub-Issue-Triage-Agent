@@ -1,0 +1,29 @@
+%%{init: {"theme":"base","themeVariables":{"background":"#ffffff","primaryColor":"#edf2fa","primaryTextColor":"#17365d","primaryBorderColor":"#31577f","lineColor":"#52657a","actorBkg":"#edf2fa","actorTextColor":"#17365d","noteBkgColor":"#fff4d8","noteTextColor":"#593d09"}}}%%
+flowchart TD
+    I["Worker reads eligible issue and labels<br/>and acquires repository snapshot when available"]:::app
+    I --> B["Start run and build bounded prompt<br/>Check lease, deadline, turns and estimated exposure"]:::app
+    B --> M["Reserve request, call Gemini, reconcile usage<br/>At most six model turns including repair"]:::ai
+    M --> Q{"Answer or tool request?"}
+    Q -->|"One eligible tool call"| T["findSimilarIssues: repository issue search<br/>searchCode: commit-pinned local source<br/>Each tool at most once per run"]:::ai
+    T --> J["Persist tool invocation and projected result"]:::db
+    J -->|"Append tool response; recheck budget"| B
+    Q -->|"Structured answer"| V["Parse and validate labels, citations and draft<br/>against allowed labels and observed evidence"]:::app
+    V -->|"Valid result"| P["Stage proposal under current lease"]:::db
+    V -->|"Invalid content"| X{"Repair still available?"}
+    Q -->|"Invalid tool request"| X
+    X -->|"Unused repair and remaining turn"| RM["Check limits, reserve request, call Gemini without tools<br/>Reconcile usage within the same six-turn cap"]:::ai
+    RM --> RV{"Valid repaired answer?<br/>Reject tool calls and validate structured content"}
+    RV -->|"Valid"| P
+    RV -->|"Invalid"| F["Human triage fallback"]:::fail
+    X -->|"No turn available"| F
+    RM -->|"Non-integrity run limit"| F
+    RM -->|"Transport or integrity failure"| ERR
+    B -->|"Non-integrity run limit"| F
+    F --> P
+    M -->|"Transport or integrity failure"| ERR["Propagate classified failure to job handling"]:::fail
+    P --> R["Reviewer inspects, edits, rejects or approves<br/>Approval binds actions for the executor"]:::human
+    classDef app fill:#17365d,color:#fff,stroke:#17365d
+    classDef db fill:#def4f0,color:#094c49,stroke:#25776f
+    classDef ai fill:#f0eafb,color:#47236a,stroke:#8055a0
+    classDef human fill:#fff4d8,color:#593d09,stroke:#ae8137
+    classDef fail fill:#fbe9e8,color:#732f32,stroke:#ac6567

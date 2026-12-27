@@ -1,0 +1,57 @@
+%%{init: {"theme":"base","themeVariables":{"background":"#ffffff","primaryColor":"#edf2fa","primaryTextColor":"#17365d","primaryBorderColor":"#31577f","lineColor":"#52657a","actorBkg":"#edf2fa","actorTextColor":"#17365d","noteBkgColor":"#fff4d8","noteTextColor":"#593d09"}}}%%
+sequenceDiagram
+    participant G as GitHub
+    participant A as API / Thymeleaf
+    participant D as PostgreSQL
+    participant W as Worker
+    participant M as Gemini
+    actor R as Reviewer
+    participant E as Executor
+    G->>A: Signed issues.opened or issues.reopened webhook
+    A->>A: Verify signature and event eligibility
+    A->>D: Persist eligible delivery and enqueue job in one transaction
+    D-->>A: Commit
+    A-->>G: HTTP 202
+    W->>D: Atomically claim due job with lease
+    W->>G: Read issue, labels and repository context
+    loop Within turn, time and exposure limits
+        W->>D: Reserve model request
+        W->>M: Send bounded prompt
+        M-->>W: Answer or requested tool call
+        W->>D: Reconcile request accounting
+        opt Allowed tool call
+            alt findSimilarIssues
+                W->>G: Search repository issues
+                G-->>W: Matching issue candidates
+            else searchCode
+                W->>W: Search local commit-pinned snapshot
+            end
+            W->>D: Journal tool result before next turn
+        end
+    end
+    W->>W: Parse answer and validate evidence
+    alt Invalid model content
+        W->>W: Allow one tool-free repair if budget permits
+        Note over W,M: Repair uses another bounded model request. Invalid repair routes to human triage.
+    else Valid answer
+        W->>W: Retain validated recommendation
+    end
+    W->>D: Stage proposal under live lease
+    R->>A: Open proposal through OAuth reviewer session
+    A->>G: Check current issue and label choices
+    opt Reviewer edits and saves
+        R->>A: Submit edited draft, label selection and revision
+        A->>D: Save edits and increment revision, keeping proposal pending
+        A-->>R: Redirect to updated proposal
+    end
+    alt Reviewer rejects
+        R->>A: Submit revision and rejection reason
+        A->>D: Record rejection
+    else Reviewer approves
+        R->>A: Submit selected actions and revision
+        A->>D: Commit approval, manifest and action rows together
+        E->>D: Claim approved action with lease
+        E->>G: Recheck eligibility and dispatch approved change
+        G-->>E: Response or uncertain outcome
+        E->>D: Persist result or recovery state
+    end

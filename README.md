@@ -388,6 +388,7 @@ The CI workflow is designed to run without live provider credentials or external
 
 ## Documentation
 
+- [Local interview demo](docs/demo.md)
 - [Architecture guide](docs/architecture/README.md)
 - [Screenshot gallery](docs/screenshots/README.md)
 - [Local database setup](docs/local-database.md)

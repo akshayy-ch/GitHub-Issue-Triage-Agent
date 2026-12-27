@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Activity','Activity',~{::section})}">
+<section>
+<div th:replace="~{ui :: intro('Activity','Proposal creation, review decisions and the latest update for each execution action. Earlier attempts may be unavailable.')}"></div>
+<div class="panel">
+  <div th:replace="~{lists :: events}"></div>
+  <nav class="pager" th:if="${page > 0 or next}">
+    <a th:if="${page > 0}" th:href="@{/approvals/activity(page=${page - 1})}">Previous</a>
+    Page [[${page + 1}]]
+    <a th:if="${next}" th:href="@{/approvals/activity(page=${page + 1})}">Next</a>
+  </nav>
+</div>
+</section>
+</html>

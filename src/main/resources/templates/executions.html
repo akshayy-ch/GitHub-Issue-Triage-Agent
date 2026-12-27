@@ -1,25 +1,24 @@
 <!doctype html>
-<html lang="en" xmlns:th="http://www.thymeleaf.org">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Execution status</title>
-  <link rel="stylesheet" href="/review.css">
-</head>
-<body>
-<nav><a href="/approvals">Issue triage</a>
-  <form method="post" th:action="@{/logout}"><button>Sign out</button></form>
-</nav>
-<main>
-<h1>Execution status</h1>
-<a th:href="@{/approvals/{id}(id=${proposal.id})}" th:text="${proposal.id}"></a>
-<p th:text="${proposal.status}"></p>
-<p th:if="${rows.isEmpty()}">No actions queued.</p>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Execution status','Review Queue',~{::section})}">
+<section>
+<a class="back" th:href="@{/approvals/{id}(id=${proposal.id})}" th:text="|← Back to issue #${proposal.number}|"></a>
+<div class="bar title"><h1>Execution status</h1>
+  <span th:replace="~{ui :: badge(${proposal.status})}"></span>
+</div>
+<div class="panel empty" th:if="${rows.isEmpty()}">
+  <i th:replace="~{ui :: icon('inbox')}"></i><h2>No actions queued.</h2>
+  <p th:if="${proposal.status == 'PENDING_APPROVAL'}">A reviewer must approve the proposal before execution.</p>
+</div>
 <p th:if="${proposal.status == 'STALE'}">Fresh triage and approval required. Completed changes remain on GitHub.</p>
 <p th:if="${proposal.status == 'EXECUTION_FAILED'}">Actions run independently. Successful changes remain in place.</p>
-<p>Check the issue before retrying. Delayed comment visibility can cause duplicate comments.</p>
-<article th:each="row : ${rows}">
-  <h2 th:text="|${row.action_type} - ${row.status}|"></h2>
+<p th:unless="${rows.isEmpty()}">Check the issue before retrying. Delayed comment visibility can cause duplicate comments.</p>
+<article class="panel pad" th:each="row : ${rows}">
+  <div class="bar">
+    <h2 th:text="${row.action_type == 'POST_COMMENT' ? 'Public comment' : 'Issue labels'}"></h2>
+    <span th:replace="~{ui :: badge(${row.status})}"></span>
+  </div>
+  <p th:if="${row.status == 'DEAD_LETTER'}" role="alert">Automatic attempts have stopped. Check the issue before taking action.</p>
   <p th:text="|Charged attempts ${row.attempt_count} - Updated ${row.updated_at}|"></p>
   <p th:text="${row.summary}"></p>
   <p th:if="${row.possibleEffect}"><strong>A comment may already exist.</strong> Its outcome is still unconfirmed.</p>
@@ -31,13 +30,12 @@
   <a th:if="${row.external_ref != null}" th:href="${row.external_ref}">View comment on GitHub</a>
   <form th:if="${row.retry}" method="post" th:action="@{/executions/{id}/retry(id=${row.id})}">
     <input type="hidden" name="lease_version" th:value="${row.lease_version}">
-    <button>Retry this action</button>
+    <button class="primary">Retry this action</button>
   </form>
   <form th:if="${row.reconcile}" method="post" th:action="@{/executions/{id}/reconcile(id=${row.id})}">
     <input type="hidden" name="lease_version" th:value="${row.lease_version}">
-    <button>Check for existing comment only</button>
+    <button class="primary">Check for existing comment only</button>
   </form>
 </article>
-</main>
-</body>
+</section>
 </html>

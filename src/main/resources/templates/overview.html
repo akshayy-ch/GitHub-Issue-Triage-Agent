@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Overview','Overview',~{::section})}">
+<section>
+<div class="bar">
+  <div th:replace="~{ui :: intro('Overview','Review proposals and track changes to GitHub issues.')}"></div>
+  <a th:replace="~{ui :: queue}"></a>
+</div>
+<div class="bar workflow">
+  <div><strong>How triage works</strong> Analyse <i th:replace="~{ui :: icon('arrow')}"></i> Review <i th:replace="~{ui :: icon('arrow')}"></i> Execute</div>
+  <a href="/approvals/getting-started">Getting Started <i th:replace="~{ui :: icon('book')}"></i></a>
+</div>
+<div class="metrics">
+  <a class="panel pending" href="/approvals?status=PENDING_APPROVAL">
+    <i th:replace="~{ui :: icon('clock')}"></i>
+    <div>Pending review<b th:text="${counts.pending}"></b></div>
+    <i th:replace="~{ui :: icon('arrow')}"></i>
+  </a>
+  <a class="panel executed" href="/approvals?status=EXECUTED">
+    <i th:replace="~{ui :: icon('check')}"></i>
+    <div>Executed<b th:text="${counts.executed}"></b></div>
+    <i th:replace="~{ui :: icon('arrow')}"></i>
+  </a>
+  <a class="panel failed" th:classappend="${counts.failed > 0 ? 'attention' : ''}" href="/approvals?status=EXECUTION_FAILED">
+    <i th:replace="~{ui :: icon('failure')}"></i>
+    <div>Execution failed<b th:text="${counts.failed}"></b></div>
+    <i th:replace="~{ui :: icon('arrow')}"></i>
+  </a>
+</div>
+<div class="split">
+  <div class="panel">
+    <div class="bar cap"><h2>Recent proposals</h2><a href="/approvals?status=ALL">View all</a></div>
+    <div th:replace="~{lists :: list(true)}"></div>
+  </div>
+  <div class="panel">
+    <div class="bar cap"><h2>Recent activity</h2><a href="/approvals/activity">View all</a></div>
+    <div th:replace="~{lists :: events}"></div>
+  </div>
+</div>
+</section>
+</html>

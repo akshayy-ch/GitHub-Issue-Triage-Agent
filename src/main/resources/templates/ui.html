@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org" th:fragment="shell(name,active,content)">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title th:text="|${name} · Triage|">Triage</title>
+  <link rel="stylesheet" href="/review.css">
+  <script th:if="${login != null}" src="/approvals/ui/review.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<aside>
+  <a class="brand" href="/approvals/overview"><i th:replace="~{ui :: icon('layers')}"></i>Triage</a>
+  <button hidden id="menu" aria-expanded="false" aria-controls="links" aria-label="Navigation"><span>Menu</span><i th:replace="~{ui :: icon('menu')}"></i></button>
+  <div id="links" th:if="${login != null}">
+    <nav aria-label="Main">
+      <small>Workspace</small>
+
+      <a href="/approvals/overview" th:attr="aria-current=${active == 'Overview' ? 'page' : null}"><i th:replace="~{ui :: icon('grid')}"></i>Overview</a>
+
+      <a href="/approvals" th:attr="aria-current=${active == 'Review Queue' ? 'page' : null}"><i th:replace="~{ui :: icon('inbox')}"></i>Review Queue
+        <span class="nav-count" th:if="${counts != null}" th:text="${counts.pending}" title="Pending review"></span>
+      </a>
+
+      <a href="/approvals/activity" th:attr="aria-current=${active == 'Activity' ? 'page' : null}"><i th:replace="~{ui :: icon('pulse')}"></i>Activity</a>
+<small>Resources</small>
+      <a href="/approvals/evaluations" th:attr="aria-current=${active == 'Evaluations' ? 'page' : null}"><i th:replace="~{ui :: icon('chart')}"></i>Evaluations</a>
+
+      <a href="/approvals/getting-started" th:attr="aria-current=${active == 'Getting Started' ? 'page' : null}"><i th:replace="~{ui :: icon('book')}"></i>Getting Started</a>
+    </nav>
+    <div class="account">
+      <b th:text="${#strings.toUpperCase(#strings.substring(login,0,1))}"></b>
+      <div><strong th:text="${login}"></strong><small>GitHub reviewer</small></div>
+      <form method="post" th:action="@{/logout}">
+        <button class="quiet" title="Sign out" aria-label="Sign out"><i th:replace="~{ui :: icon('logout')}"></i></button>
+      </form>
+    </div>
+  </div>
+</aside>
+<div class="workspace">
+  <header th:if="${repo}">
+    <a class="repository" rel="noreferrer" th:href="${'https://github.com/' + repo}" th:aria-label="|Open ${repo} on GitHub|">
+      <i th:replace="~{ui :: icon('repo')}"></i><b th:text="${repo}"></b><i th:replace="~{ui :: icon('external')}"></i>
+    </a>
+    <span>/</span><a th:if="${active == 'Review Queue'}" href="/approvals">Review Queue</a>
+    <span th:unless="${active == 'Review Queue'}" th:text="${active}"></span>
+  </header>
+  <main id="main">
+    <p th:if="${notice}" class="notice" role="status" th:text="${notice}"></p>
+    <th:block th:replace="${content}"></th:block>
+  </main>
+</div>
+<th:block th:if="false">
+  <svg th:fragment="icon(key)" th:switch="${key}" viewBox="0 0 24 24" aria-hidden="true"
+       fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+    <path th:case="'grid'" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>
+    <path th:case="'inbox'" d="M3 14l4-10h10l4 10v6H3zM3 14h5l2 3h4l2-3h5"/>
+    <path th:case="'pulse'" d="M2 12h5l3-9 4 18 3-9h5"/>
+    <path th:case="'chart'" d="M4 4v16h17M9 15v-4m5 4V5m5 10V9"/>
+    <path th:case="'book'" d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/>
+    <path th:case="'logout'" d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/>
+    <path th:case="'repo'" d="M6 17h13V3H6Q4 3 4 5v14q0 2 2 2h2m8 0h3v-4M9 7h5M10 17v5l2-1 2 1v-5"/>
+    <path th:case="'arrow'" d="M4 12h16m-7-7 7 7-7 7"/>
+    <path th:case="'check'" d="M5 12l4 4L19 6"/>
+    <path th:case="'failure'" d="M12 8v5m0 3v.1M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"/>
+    <path th:case="'search'" d="M16 10a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0m-2 5 6 6"/>
+    <path th:case="'issue'" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0m-8 0a1 1 0 1 1-2 0 1 1 0 1 1 2 0"/>
+    <path th:case="'copy'" d="M9 9h11v12H9zM5 15H3V3h11v2"/>
+    <path th:case="'external'" d="M14 4h6v6M20 4 10 14m0-9H4v15h15v-6"/>
+    <path th:case="'menu'" d="M3 6h18M3 12h18M3 18h18"/>
+    <path th:case="'layers'" d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>
+    <path th:case="'clock'" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2"/>
+    <path th:case="'code'" d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/>
+  </svg>
+  <span th:fragment="badge(state)" class="badge" th:attr="data-state=${state}"
+        th:text="${state == 'PENDING_APPROVAL' ? 'Pending review' : #strings.capitalize(#strings.toLowerCase(#strings.replace(state,'_',' ')))}"></span>
+  <div th:fragment="intro(title,description)" class="intro">
+    <h1 th:text="${title}"></h1><p th:text="${description}"></p>
+  </div>
+  <a th:fragment="queue" class="button primary" href="/approvals">Open review queue <i th:replace="~{ui :: icon('arrow')}"></i></a>
+</th:block>
+</body>
+</html>

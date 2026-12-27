@@ -50,18 +50,48 @@ class ReviewStore {
         return db.queryForMap("""
                 SELECT count(*) FILTER (WHERE approval_status='PENDING_APPROVAL') AS pending,
                        count(*) FILTER (WHERE approval_status='PENDING_APPROVAL' AND needs_human_triage) AS human,
-                       count(*) FILTER (WHERE approval_status='STALE') AS stale
+                       count(*) FILTER (WHERE approval_status='STALE') AS stale,
+                       count(*) FILTER (WHERE approval_status='EXECUTED') AS executed,
+                       count(*) FILTER (WHERE approval_status='EXECUTION_FAILED') AS failed,
+                       count(*) AS total
                 FROM proposed_actions WHERE repository_key=?
                 """, repo);
     }
 
     List<Map<String, Object>> page(String repo, int page) {
+        return proposals(repo, page, "PENDING_APPROVAL", "", 20);
+    }
+
+    List<Map<String, Object>> proposals(String repo, int page, String status, String query, int limit) {
         return db.queryForList("""
-                SELECT p.id, p.issue_number, r.issue_title, p.needs_human_triage, p.created_at
+                SELECT p.id, p.issue_number, r.issue_title, p.needs_human_triage, p.approval_status,
+                       to_char(p.created_at AT TIME ZONE 'UTC','Mon DD, YYYY · HH24:MI') AS created_at
                 FROM proposed_actions p JOIN triage_runs r ON p.run_id=r.id
-                WHERE p.repository_key=? AND p.approval_status='PENDING_APPROVAL'
-                ORDER BY p.created_at DESC,p.id DESC LIMIT 20 OFFSET ?
-                """, repo, page * 20);
+                WHERE p.repository_key=? AND (?='ALL' OR p.approval_status=?)
+                  AND (?='' OR strpos(lower(r.issue_title),lower(?))>0 OR p.issue_number::text=?)
+                ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?
+                """, repo, status, status, query, query, query.replaceFirst("^#", ""), limit, page * 20);
+    }
+
+    List<Map<String, Object>> activity(String repo, int page, int limit) {
+        // Only retained events and the latest state per action, never inferred intermediate transitions.
+        return db.queryForList("""
+                SELECT p.id, p.issue_number, r.issue_title, e.kind, e.state,
+                       to_char(e.at_time AT TIME ZONE 'UTC','Mon DD, YYYY · HH24:MI') AS happened
+                FROM proposed_actions p JOIN triage_runs r ON p.run_id=r.id
+                CROSS JOIN LATERAL (
+                    SELECT p.created_at, 'Proposal', 'Created'
+                    UNION ALL
+                    SELECT p.reviewed_at, 'Review',
+                           CASE WHEN p.approval_status='REJECTED' THEN 'Rejected' ELSE 'Approved' END
+                    WHERE p.reviewed_at IS NOT NULL AND
+                          (p.approval_status='REJECTED' OR p.approved_manifest_hash IS NOT NULL)
+                    UNION ALL
+                    SELECT a.updated_at, a.action_type, a.status FROM action_executions a WHERE a.proposal_id=p.id
+                ) e(at_time,kind,state)
+                WHERE p.repository_key=?
+                ORDER BY e.at_time DESC,p.id DESC,e.kind LIMIT ? OFFSET ?
+                """, repo, limit, page * 20);
     }
 
     List<Map<String, Object>> tools(UUID run) {

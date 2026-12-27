@@ -1,29 +1,31 @@
 <!doctype html>
-<html lang="en" xmlns:th="http://www.thymeleaf.org">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Pending proposals</title>
-  <link rel="stylesheet" href="/review.css">
-</head>
-<body>
-<nav><a href="/approvals">Issue triage</a>
-  <form method="post" th:action="@{/logout}"><button>Sign out</button></form>
-</nav>
-<main>
-<h1>Pending proposals</h1>
-<p>Pending <b th:text="${counts.pending}"></b> · Needs human review <b th:text="${counts.human}"></b>
- · Marked stale <b th:text="${counts.stale}"></b></p>
-<p>Open a proposal to check the current issue.</p>
-<article th:each="row : ${rows}">
-  <a th:href="@{/approvals/{id}(id=${row.id})}" th:text="|#${row.issue_number} ${row.issue_title}|"></a>
-  <strong th:if="${row.needs_human_triage}">Needs human review</strong>
-  <small th:text="${row.created_at}"></small>
-</article>
-<nav>
-  <a th:if="${page > 0}" th:href="@{/approvals(page=${page - 1})}">Previous</a>
-  <a th:if="${page < 10000 and (page + 1) * 20 < counts.pending}" th:href="@{/approvals(page=${page + 1})}">Next</a>
-</nav>
-</main>
-</body>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Review Queue','Review Queue',~{::section})}">
+<section>
+<div class="bar">
+  <div th:replace="~{ui :: intro('Review Queue','Open a proposal to verify the issue and review the suggested changes.')}"></div>
+  <span class="badge" data-state="PENDING_APPROVAL">[[${counts.pending}]] pending</span>
+</div>
+<div class="panel">
+  <form class="filters" action="/approvals" role="search">
+    <label><i th:replace="~{ui :: icon('search')}"></i>
+      <input type="search" name="q" aria-label="Issue title or number" maxlength="96" placeholder="Search by title or issue number" th:value="${q}">
+    </label>
+    <input type="hidden" name="status" th:value="${status}">
+    <button>Search</button>
+    <a th:if="${status != 'PENDING_APPROVAL' or q != '' or page > 0}" href="/approvals">Clear filters</a>
+  </form>
+  <nav aria-label="Proposal status" class="chips">
+    <a th:each="s : ${states}" th:href="@{/approvals(status=${s},q=${q})}"
+       th:attr="aria-current=${status == s ? 'page' : null}"
+       th:text="${s == 'PENDING_APPROVAL' ? 'Pending review' : (s == 'EXECUTION_FAILED' ? 'Failed' : #strings.capitalize(#strings.toLowerCase(s)))}"></a>
+  </nav>
+  <div th:replace="~{lists :: list(false)}"></div>
+  <nav class="pager" th:if="${page > 0 or next}">
+    <a th:if="${page > 0}" th:href="@{/approvals(page=${page - 1},status=${status},q=${q})}">Previous</a>
+    Page [[${page + 1}]]
+    <a th:if="${next}" th:href="@{/approvals(page=${page + 1},status=${status},q=${q})}">Next</a>
+  </nav>
+</div>
+</section>
 </html>

@@ -31,6 +31,13 @@ public final class ApprovalDatabaseChecks {
         var id = db.queryForObject("SELECT id FROM proposed_actions", UUID.class);
         var p = store.read(repo, id, false);
         assertThat(store.page(repo, 0)).hasSize(1);
+        assertThat(store.proposals(repo,0,"ALL","#"+p.number(),21)).hasSize(1);
+        assertThat(store.proposals(repo,0,"EXECUTED","",21)).isEmpty();
+        assertThat(store.proposals("other/repo",0,"ALL","",21)).isEmpty();
+        assertThat(store.proposals(repo,1,"ALL","",21)).isEmpty();
+        assertThat(store.activity(repo,0,5)).singleElement().satisfies(row ->
+                assertThat(row).containsEntry("kind","Proposal").containsEntry("state","Created"));
+        assertThat(store.activity("other/repo",0,5)).isEmpty();
         assertThat(store.counts(repo).get("pending")).isEqualTo(1L);
         assertThatThrownBy(() -> store.read("other/repo", id, false)).isInstanceOf(ResponseStatusException.class);
         Runnable approve = () -> store.approve(p, actor, issue, actions, null);

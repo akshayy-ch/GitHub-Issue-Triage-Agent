@@ -1,10 +1,12 @@
 package com.akshay.triageagent.approval;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import com.akshay.triageagent.agent.Json;
 import com.akshay.triageagent.agent.SnapshotHash;
 import com.akshay.triageagent.approval.Confirmations.Selection;
 import com.akshay.triageagent.approval.ReviewStore.Proposal;
@@ -21,6 +23,7 @@ import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 
 import static com.akshay.triageagent.approval.ReviewPolicy.invalid;
 
@@ -48,16 +51,75 @@ final class ApprovalController {
         return "review-message";
     }
 
+    private static final List<String> STATES = List.of("PENDING_APPROVAL", "ALL", "APPROVED",
+            "EXECUTED", "EXECUTION_FAILED", "REJECTED", "STALE", "SUPERSEDED");
+
+    private void workspace(Model model) {
+        model.addAttribute("login", reviewers.current().login());
+        model.addAttribute("repo", policy.repo());
+    }
+
     @GetMapping("/approvals")
-    String dashboard(@RequestParam(defaultValue = "0") int page, Model model) {
-        reviewers.current();
-        if (page < 0 || page > 10000) throw invalid();
-        var rows = store.page(policy.repo(), page);
+    String dashboard(@RequestParam(defaultValue = "0") int page,
+                     @RequestParam(defaultValue = "PENDING_APPROVAL") String status,
+                     @RequestParam(defaultValue = "") String q, Model model) {
+        workspace(model);
+        if (page < 0 || page > 10000 || !STATES.contains(status) || q.length() > 96
+                || q.chars().anyMatch(Character::isISOControl)) throw invalid();
+        String query = policy.clean(q.strip());
+        var counts = store.counts(policy.repo());
+        boolean pending = status.equals("PENDING_APPROVAL") && query.isEmpty();
+        var rows = pending ? store.page(policy.repo(), page)
+                : store.proposals(policy.repo(), page, status, query, 21);
+        rows.forEach(this::redact);
+        model.addAttribute("counts", counts);
+        model.addAttribute("rows", rows.stream().limit(20).toList());
+        model.addAttribute("next", page < 10000 && (pending
+                ? (page + 1) * 20 < ((Number) counts.get("pending")).longValue() : rows.size() > 20));
+        model.addAttribute("page", page);
+        model.addAttribute("states", STATES);
+        model.addAttribute("status", status);
+        model.addAttribute("q", query);
+        return "approvals";
+    }
+
+    @GetMapping("/approvals/overview")
+    String overview(Model model) {
+        workspace(model);
+        var rows = store.proposals(policy.repo(), 0, "ALL", "", 6);
         rows.forEach(this::redact);
         model.addAttribute("counts", store.counts(policy.repo()));
         model.addAttribute("rows", rows);
+        events(0, 5, model);
+        return "overview";
+    }
+
+    @GetMapping("/approvals/activity")
+    String activity(@RequestParam(defaultValue = "0") int page, Model model) {
+        workspace(model);
+        if (page < 0 || page > 10000) throw invalid();
+        events(page, 21, model);
+        return "activity";
+    }
+
+    private void events(int page, int limit, Model model) {
+        var events = store.activity(policy.repo(), page, limit);
+        events.forEach(this::redact);
+        model.addAttribute("events", events.stream().limit(20).toList());
         model.addAttribute("page", page);
-        return "approvals";
+        model.addAttribute("next", page < 10000 && events.size() > 20);
+    }
+
+    @GetMapping("/approvals/getting-started")
+    String guide(Model model) {
+        workspace(model);
+        return "getting-started";
+    }
+
+    @GetMapping("/approvals/evaluations")
+    String evaluations(Model model) {
+        workspace(model);
+        return "evaluations";
     }
 
     private void redact(Map<String, Object> row) {
@@ -131,7 +193,7 @@ final class ApprovalController {
 
     @GetMapping("/approvals/{id}/executions")
     String executions(@PathVariable UUID id, Model model) {
-        reviewers.current();
+        workspace(model);
         var p = store.read(policy.repo(), id, false);
         model.addAttribute("proposal", p);
         model.addAttribute("rows", store.executions(p.id()).stream().map(row -> display(p,row)).toList());
@@ -160,7 +222,17 @@ final class ApprovalController {
         model.addAttribute("proposal", p);
         model.addAttribute("fields", fields);
         model.addAttribute("tools", tools);
-        model.addAttribute("evidence", policy.clean(p.evidence()));
+        workspace(model);
+        evidence(p.evidence(), model);
+        if (p.details().get("validation_notes") instanceof String notes) {
+            var reasons = new ArrayList<String>();
+            for (var note : Json.parse(notes, 131072)) {
+                String field = note.path("field").asString("");
+                String code = note.path("code").asString("");
+                if (!code.isBlank()) reasons.add(policy.clean(field + " · " + code));
+            }
+            model.addAttribute("notes", reasons);
+        }
         model.addAttribute("labels", labels);
         model.addAttribute("storedLabels", p.labels().stream().map(policy::clean).toList());
         model.addAttribute("storedComment", policy.clean(p.comment()));
@@ -178,18 +250,37 @@ final class ApprovalController {
         return "proposal";
     }
 
+    private void evidence(String json, Model model) {
+        var issues = new ArrayList<String>();
+        var code = new ArrayList<String>();
+        if (json != null) {
+            var citations = Json.parse(json, 131072);
+            for (var item : citations) {
+                String ref = policy.clean(item.path("ref").asString(""));
+                if (item.path("type").asString("").equals("ISSUE") && ref.matches("[1-9][0-9]{0,9}")) {
+                    issues.add(ref);
+                } else if (item.path("type").asString("").equals("CODE")) {
+                    code.add(ref + " · lines " + item.path("lineStart").asInt() + "–" + item.path("lineEnd").asInt());
+                }
+            }
+        }
+        model.addAttribute("issues", issues);
+        model.addAttribute("code", code);
+    }
+
     @PostMapping("/approvals/{id}/reject")
-    String reject(@PathVariable UUID id, HttpServletRequest request) {
+    String reject(@PathVariable UUID id, HttpServletRequest request, RedirectAttributes flash) {
         var actor = reviewers.current();
         validate(request, Set.of("revision", "reason", "_csrf"));
         var p = pending(id, request);
         store.reject(p, actor, policy.reason(required(request, "reason")));
+        flash.addFlashAttribute("notice", "Proposal rejected. No actions were queued.");
         return "redirect:/approvals";
     }
 
     @PostMapping("/approvals/{id}/{operation:save|approve}")
     String submit(@PathVariable UUID id, @PathVariable String operation, HttpServletRequest request,
-                  HttpServletResponse response, Model model) {
+                  HttpServletResponse response, Model model, RedirectAttributes flash) {
         var actor = reviewers.current();
         boolean approve = operation.equals("approve");
         validate(request, approve ? Set.of("revision", "labels", "comment", "ticket", "_csrf")
@@ -207,6 +298,7 @@ final class ApprovalController {
         }
         if (!approve) {
             store.save(p, actions);
+            flash.addFlashAttribute("notice", "Edits saved. Approval is still required.");
             return "redirect:/approvals/" + id;
         }
         var issue = policy.current(p);
@@ -223,6 +315,7 @@ final class ApprovalController {
             return render(p, issue, labels, actions, model);
         }
         store.approve(p, actor, issue, actions, ticket);
+        flash.addFlashAttribute("notice", "Approved. Check each action below for its execution status.");
         return "redirect:/approvals/" + id + "/executions";
     }
 

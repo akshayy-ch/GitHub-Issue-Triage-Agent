@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Getting Started','Getting Started',~{::section})}">
+<section>
+<div class="bar">
+  <div th:replace="~{ui :: intro('Getting Started','From a new GitHub issue to a response you approve.')}"></div>
+  <a class="button primary" href="/approvals">Start reviewing issues <i th:replace="~{ui :: icon('arrow')}"></i></a>
+</div>
+<ol class="steps">
+  <li class="panel">
+    <div><i th:replace="~{ui :: icon('inbox')}"></i> Step 1</div>
+    <h2>Receive issue</h2><p>GitHub sends an issue to Triage. The API verifies the delivery and queues eligible work.</p>
+  </li>
+  <li class="panel">
+    <div><i th:replace="~{ui :: icon('layers')}"></i> Step 2</div>
+    <h2>Analyse issue</h2><p>The agent reads the issue, checks available references and proposes labels and a reply.</p>
+  </li>
+  <li class="panel">
+    <div><i th:replace="~{ui :: icon('book')}"></i> Step 3</div>
+    <h2>Review proposal</h2><p>Compare the issue and evidence. Edit the draft, check the labels and approve or reject.</p>
+  </li>
+  <li class="panel">
+    <div><i th:replace="~{ui :: icon('check')}"></i> Step 4</div>
+    <h2>Execute approved actions</h2><p>The executor verifies approval before applying changes. Check each result in Execution status.</p>
+  </li>
+</ol>
+<article class="panel pad faq">
+  <h2>Frequently asked questions</h2>
+  <details>
+    <summary>Does the agent automatically publish comments?</summary>
+    <p>No. Only the executor can post a comment, and only after a reviewer approves it. Clear the draft to leave out the comment.</p>
+  </details>
+  <details>
+    <summary>What happens when I save edits?</summary>
+    <p>The updated draft and label selection stay in the review queue. Saving does not publish to GitHub.</p>
+  </details>
+  <details>
+    <summary>What happens when I reject a proposal?</summary>
+    <p>Enter a reason to record the rejection. No actions are queued for that proposal.</p>
+  </details>
+  <details>
+    <summary>What happens if an issue changes before approval?</summary>
+    <p>Compare the original and current issue. You must confirm the changed issue again before approval. If the issue is no longer eligible, approval is blocked.</p>
+  </details>
+  <details>
+    <summary>What should I do when execution fails?</summary>
+    <p>Open the proposal from Activity and check Execution status. Some changes may already be on GitHub. Check for an existing comment before retrying. Use the read-only check when offered. Stale proposals require fresh triage and approval.</p>
+  </details>
+</article>
+</section>
+</html>

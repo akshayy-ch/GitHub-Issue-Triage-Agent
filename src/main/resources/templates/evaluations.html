@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ui :: shell('Evaluations','Evaluations',~{::section})}">
+<section>
+<div th:replace="~{ui :: intro('Evaluations','How to interpret the checks behind Triage.')}"></div>
+<div class="stack">
+  <article class="panel pad"><h2><i th:replace="~{ui :: icon('layers')}"></i>Scripted replay</h2>
+    <p>Offline tests run synthetic issues against recorded responses. They check repeatable behavior such as label selection, evidence validation and resistance to misleading instructions. Passing replay cannot establish live model accuracy.</p></article>
+  <article class="panel pad"><h2><i th:replace="~{ui :: icon('pulse')}"></i>Live evaluation</h2>
+    <p>Separately authorized trials use a live provider. Development and holdout evaluation remain incomplete. Completed outputs alone cannot establish overall reliability, duplicate recall, injection resistance or stability.</p></article>
+  <article class="panel pad"><h2><i th:replace="~{ui :: icon('book')}"></i>Where are the results?</h2>
+    <p>This workspace has no verified report feed. Evaluation reports stay with the test environment. Review completion and interruption counts alongside quality scores when reading those reports.</p>
+    <a href="/approvals/getting-started">Learn how to review a proposal →</a></article>
+</div>
+</section>
+</html>

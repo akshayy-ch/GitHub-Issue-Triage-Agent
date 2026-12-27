@@ -216,6 +216,100 @@ class ApprovalWebTests {
         mvc.perform(post(url + "/executions").with(user(42)).with(csrf())).andExpect(status().isMethodNotAllowed());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"overview","activity","getting-started","evaluations","ui/review.js"})
+    void workspaceRoutes(String path) throws Exception {
+        String route = "/approvals/" + path;
+        when(store.counts(repo)).thenReturn(Map.of("pending",0,"total",0,"executed",0,"failed",0));
+        mvc.perform(get(route)).andExpect(status().is3xxRedirection());
+        mvc.perform(get(route).with(oauth2Login())).andExpect(status().isForbidden());
+        // Static code is role protected. Data routes also recheck the numeric identity.
+        if (!path.endsWith(".js")) {
+            mvc.perform(get(route).with(user(99))).andExpect(status().isForbidden());
+        }
+        var response = mvc.perform(get(route).with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        if (path.endsWith(".js")) assertThat(response).contains("beforeunload");
+        else assertThat(response).contains("aria-current=\"page\"","/approvals/getting-started",
+                "/approvals/overview","/approvals/evaluations","/approvals/activity",repo,"reviewer","_csrf");
+    }
+
+    @Test void queueFilters() throws Exception {
+        var row = new HashMap<>(store.page(repo,0).getFirst());
+        row.put("approval_status","EXECUTED");
+        row.put("issue_title","<script>ghp_synthetic</script>");
+        when(store.proposals(repo,1,"EXECUTED","bug",21)).thenReturn(Collections.nCopies(21,row));
+        var html = mvc.perform(get("/approvals?page=1&status=EXECUTED&q=bug").with(user(42)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("Previous","Next","page=2&amp;status=EXECUTED&amp;q=bug","&lt;script&gt;")
+                .doesNotContain("ghp_synthetic","<script>");
+        assertThat(html.split("class=\"subject\"", -1)).hasSize(21);
+        for (String filter : List.of("status=bogus","q="+"x".repeat(97),"page=-1")) {
+            mvc.perform(get("/approvals?"+filter).with(user(42))).andExpect(status().isBadRequest());
+        }
+        mvc.perform(get("/approvals/activity?page=10001").with(user(42))).andExpect(status().isBadRequest());
+    }
+
+    @Test void emptyQueues() throws Exception {
+        when(store.page(repo,0)).thenReturn(List.of());
+        when(store.counts(repo)).thenReturn(Map.of("total",0,"pending",0));
+        mvc.perform(get("/approvals").with(user(42))).andExpect(content().string(
+                org.hamcrest.Matchers.containsString("No proposals yet")));
+        when(store.counts(repo)).thenReturn(Map.of("total",2,"pending",0));
+        mvc.perform(get("/approvals").with(user(42))).andExpect(content().string(
+                org.hamcrest.Matchers.containsString("No pending proposals")));
+        mvc.perform(get("/approvals?q=missing").with(user(42))).andExpect(content().string(
+                org.hamcrest.Matchers.containsString("No matching proposals")));
+    }
+
+    @Test void approvedEvidenceIsReadOnly() throws Exception {
+        when(store.read(repo,id,false)).thenReturn(new Proposal(id, proposal.run(), repo, 1, "7", 2, "APPROVED",
+                proposal.snapshot(), null, """
+                [{"type":"ISSUE","ref":"12"},{"type":"CODE","ref":"<img>","lineStart":2,"lineEnd":4}]
+                """, List.of("bug"), "Checked", proposal.details()));
+        var html = mvc.perform(get(url).with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("Approved actions","Checked","Issue #12","&lt;img&gt;","lines 2")
+                .doesNotContain("<img>",url+"/approve",url+"/reject",url+"/save");
+    }
+
+    @Test void queueNavigationPreservesSearchAndStatus() throws Exception {
+        String html = mvc.perform(get("/approvals").param("status","EXECUTION_FAILED")
+                .param("q","cache").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("https://github.com/"+repo,"nav-count","Clear filters",
+                "name=\"status\" value=\"EXECUTION_FAILED\"","aria-current=\"page\">Failed</a>");
+        for (String state : List.of("ALL","PENDING_APPROVAL","APPROVED","REJECTED","STALE",
+                "SUPERSEDED","EXECUTED","EXECUTION_FAILED")) {
+            assertThat(html).contains("status="+state+"&amp;q=cache");
+        }
+        verify(store,times(1)).counts(repo);
+    }
+
+    @Test void timelineGroupsUtcDaysAndEscapesEvents() throws Exception {
+        var events = new ArrayList<Map<String,Object>>();
+        for (String stamp : List.of("Jan 02, 2026 · 10:40","Jan 02, 2026 · 09:00","Jan 01, 2026 · 23:00")) {
+            events.add(new HashMap<>(Map.of("happened",stamp,"kind","POST_COMMENT","state","DEAD_LETTER",
+                    "issue_number",1,"issue_title","<script>unsafe</script>","id",id)));
+        }
+        when(store.activity(repo,0,21)).thenReturn(events);
+        String html = mvc.perform(get("/approvals/activity").with(user(42))).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(html).containsOnlyOnce("Jan 02, 2026 · UTC").containsOnlyOnce("Jan 01, 2026 · UTC")
+                .contains("10:40","Needs attention","Public comment","&lt;script&gt;",url)
+                .doesNotContain("<script>unsafe");
+        verify(store,never()).counts(repo);
+    }
+
+    @Test void reviewerGuidance() throws Exception {
+        String guide = mvc.perform(get("/approvals/getting-started").with(user(42)))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(guide).contains("Start reviewing issues","<summary>What happens when I save edits?");
+        String review = mvc.perform(get(url).with(user(42))).andReturn().getResponse().getContentAsString();
+        assertThat(review).contains("href=\"#review\"","id=\"review\"","id=\"selected-labels\"",
+                "id=\"selected-comment\"","Saving edits does not publish","name=\"revision\"");
+    }
+
     @Test void staleReview() throws Exception {
         var current = issue("Updated");
         when(reader.getIssue(1)).thenReturn(current);

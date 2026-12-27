@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<body>
+<div th:fragment="list(compact)">
+  <div th:unless="${rows.isEmpty()}" class="proposals" th:classappend="${compact ? 'compact' : ''}">
+    <div class="row headings"><span>Issue</span><span>Status</span><span th:unless="${compact}">Created · UTC</span></div>
+    <a class="row" th:each="row : ${rows}" th:href="@{/approvals/{id}(id=${row.id})}">
+      <div class="subject"><i th:replace="~{ui :: icon('issue')}"></i>
+        <div><strong th:text="${row.issue_title}"></strong>
+          <small>#[[${row.issue_number}]] <span th:if="${row.needs_human_triage}"> · Needs human review</span></small>
+        </div>
+      </div>
+      <span th:replace="~{ui :: badge(${row['approval_status'] ?: 'PENDING_APPROVAL'})}"></span>
+      <time th:unless="${compact}" th:text="${row.created_at}"></time>
+      <b class="open" th:unless="${compact}">[[${row['approval_status'] == 'PENDING_APPROVAL' ? 'Review' : 'View'}]] <i th:replace="~{ui :: icon('arrow')}"></i></b>
+    </a>
+  </div>
+  <div class="empty" th:if="${rows.isEmpty()}">
+    <i th:replace="~{ui :: icon('inbox')}"></i>
+    <th:block th:if="${counts['total'] == 0}">
+      <h2>No proposals yet</h2><p>Proposals appear here after the worker processes an eligible GitHub issue.</p>
+      <a href="/approvals/getting-started">Learn how triage works</a>
+    </th:block>
+    <th:block th:unless="${counts['total'] == 0}">
+      <h2 th:text="${status == 'PENDING_APPROVAL' and #strings.isEmpty(q) and page == 0 ? 'No pending proposals' : 'No matching proposals'}"></h2>
+      <p>Try a different search or status.</p><a href="/approvals?status=ALL">Show all proposals</a>
+    </th:block>
+  </div>
+</div>
+<div th:fragment="events" class="events">
+  <th:block th:each="event, index : ${events}" th:with="day=${#strings.substringBefore(event.happened,' · ')}">
+    <h3 th:if="${index.first or day != #strings.substringBefore(events[index.index - 1].happened,' · ')}">[[${day}]] · UTC</h3>
+    <a th:href="@{/approvals/{id}(id=${event.id})}"
+       th:with="kind=${event.kind}, state=${event.state}" th:attr="data-result=${state}">
+      <i th:replace="~{ui :: icon(${kind == 'Proposal' ? 'layers' : (kind == 'Review' ? 'inbox' : (state == 'DEAD_LETTER' ? 'failure' : 'pulse'))})}"></i>
+      <div>
+        <strong>
+          <span th:switch="${kind}">
+            <span th:case="'Proposal'">Proposal created</span>
+            <span th:case="'Review'" th:text="${state == 'Approved' ? 'Proposal approved' : 'Proposal rejected'}"></span>
+            <span th:case="'POST_COMMENT'">Public comment</span>
+            <span th:case="'APPLY_LABELS'">Issue labels</span>
+          </span>
+          <span th:unless="${kind == 'Proposal' or kind == 'Review'}" class="outcome"
+                th:text="${state == 'DEAD_LETTER' ? 'Needs attention' : #strings.capitalize(#strings.toLowerCase(#strings.replace(state,'_',' ')))}"></span>
+        </strong>
+        <span class="event-title">#[[${event.issue_number}]] [[${event.issue_title}]]</span>
+      </div>
+      <time th:text="${#strings.substringAfter(event.happened,' · ')}"></time>
+    </a>
+  </th:block>
+  <p class="empty" th:if="${events.isEmpty()}">No recorded activity on this page.</p>
+</div>
+</body></html>
